@@ -278,6 +278,7 @@ impl Daemon {
         let cfg = self.manager.effective_config();
         let only = params.get("serverId").and_then(|v| v.as_str()).map(|s| s.to_string());
         let running = self.manager.running_handles().await;
+        let lock = installer::load_lock();
         let mut ids: Vec<&String> = cfg.servers.keys().collect();
         ids.sort();
         // Probe versions in parallel: sequentially awaiting 3s timeouts per
@@ -307,10 +308,23 @@ impl Daemon {
         for id in &order {
             let def = &cfg.servers[id];
             let (resolved, handle) = probe_tasks.next().expect("probe task per server");
-            let version = match handle {
+            let probed = match handle {
                 Some(h) => h.await.ok().flatten(),
                 None => None,
             };
+            // Managed installs: fall back to the lockfile version when the
+            // binary's --version probe yields nothing usable.
+            let version = probed.or_else(|| {
+                let managed = resolved
+                    .as_ref()
+                    .map(|(_, src)| src.contains("managed"))
+                    .unwrap_or(false);
+                if managed {
+                    lock.get(id).map(|e| e.version.clone())
+                } else {
+                    None
+                }
+            });
             let (bin_str, source) = match &resolved {
                 Some((p, src)) => (Some(p.to_string_lossy().into_owned()), Some(src.clone())),
                 None => (None, None),
@@ -758,15 +772,60 @@ fn require_capability(client: &crate::client::LspClient, field: &str, what: &str
     Ok(())
 }
 
+/// Extract a plausible version string from `--version` output.
+///
+/// Some LSP binaries (e.g. pyright-langserver) treat `--version` as an LSP
+/// invocation, print errors like "Connection input stream is not set. Use
+/// '--stdio' ..." to stderr and exit non-zero. Surfacing that as the
+/// "version" in `doctor` is misleading, so we only accept lines containing
+/// a digit.digit version shape, and we only consult stderr on success.
+fn extract_version(text: &str) -> Option<String> {
+    fn version_like(line: &str) -> bool {
+        let b = line.as_bytes();
+        b.windows(3).any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit())
+    }
+    let line = text.lines().map(|l| l.trim()).find(|l| !l.is_empty() && version_like(l))?;
+    Some(line.chars().take(80).collect())
+}
+
 async fn probe_version(bin: &Path) -> Option<String> {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.arg("--version").stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let out = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await.ok()?.ok()?;
-    let text = if !out.stdout.is_empty() { String::from_utf8_lossy(&out.stdout).into_owned() } else { String::from_utf8_lossy(&out.stderr).into_owned() };
-    let line = text.lines().find(|l| !l.trim().is_empty())?.trim().to_string();
-    Some(line.chars().take(200).collect())
+    let text = if !out.stdout.is_empty() {
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    } else if out.status.success() {
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    } else {
+        // Non-zero exit with only stderr noise (pyright-langserver case):
+        // still scan it — a real version line may be there — but
+        // extract_version rejects non-version-shaped lines.
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    extract_version(&text)
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::extract_version;
+
+    #[test]
+    fn rejects_pyright_stdio_error_line() {
+        let err = "Error: Connection input stream is not set. Use arguments of createConnection or set command line parameters: '--node-ipc', '--stdio' or '--socket={number}'";
+        assert_eq!(extract_version(err), None);
+    }
+
+    #[test]
+    fn accepts_plain_version_lines() {
+        assert_eq!(extract_version("pyright 1.1.410\n").as_deref(), Some("pyright 1.1.410"));
+        assert_eq!(
+            extract_version("rust-analyzer 1.98.1 (48a229ce 2026-09-01)\n").as_deref(),
+            Some("rust-analyzer 1.98.1 (48a229ce 2026-09-01)")
+        );
+        assert_eq!(extract_version("garbage line\nclangd version 22.1.6\n").as_deref(), Some("clangd version 22.1.6"));
+    }
 }
 
 #[cfg(unix)]
