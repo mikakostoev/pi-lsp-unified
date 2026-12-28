@@ -121,6 +121,10 @@ fn main() {
     let mut got_shutdown = false;
     let crash_after_init = std::env::var("MOCK_LSP_CRASH_AFTER_INIT").map(|v| v == "1").unwrap_or(false);
     let publish_delay: u64 = std::env::var("MOCK_LSP_PUBLISH_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    // Cold-start simulation: first N workspace/symbol (resp. navigation)
+    // calls answer empty, as a still-indexing server would.
+    let mut empty_ws_remaining: usize = std::env::var("MOCK_LSP_EMPTY_WS_CALLS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut empty_loc_remaining: usize = std::env::var("MOCK_LSP_EMPTY_LOC_CALLS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
 
     while let Some(body) = read_frame(&mut stdin) {
         let msg: serde_json::Value = match serde_json::from_slice(&body) {
@@ -221,6 +225,16 @@ fn main() {
                 }
             }
             "textDocument/didClose" => {
+                if method != "textDocument/hover" && empty_loc_remaining > 0 {
+                    empty_loc_remaining -= 1;
+                    let result = if method == "textDocument/references" {
+                        serde_json::json!([])
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    write_frame(&mut stdout, &serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}));
+                    continue;
+                }
                 let uri = params.get("textDocument").and_then(|t| t.get("uri")).and_then(|u| u.as_str()).unwrap_or("").to_string();
                 docs.remove(&uri);
                 write_frame(&mut stdout, &serde_json::json!({
@@ -317,6 +331,11 @@ fn main() {
                 write_frame(&mut stdout, &serde_json::json!({"jsonrpc": "2.0", "id": id, "result": symbols}));
             }
             "workspace/symbol" => {
+                if empty_ws_remaining > 0 {
+                    empty_ws_remaining -= 1;
+                    write_frame(&mut stdout, &serde_json::json!({"jsonrpc": "2.0", "id": id, "result": []}));
+                    continue;
+                }
                 let query = params.get("query").and_then(|q| q.as_str()).unwrap_or("").to_ascii_lowercase();
                 let mut out = Vec::new();
                 for (uri, text) in &docs {

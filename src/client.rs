@@ -22,6 +22,58 @@ pub struct DocState {
     pub language_id: String,
 }
 
+/// Index-readiness signals observed from a server: generic $/progress
+/// tokens and rust-analyzer's serverStatus (authoritative when present).
+#[derive(Default)]
+struct Readiness {
+    tokens: std::collections::HashSet<String>,
+    progress_seen: bool,
+    progress_ready: bool,
+    ra_seen: bool,
+    ra_ready: bool,
+}
+
+impl Readiness {
+    fn note_progress(&mut self, token: &str, kind: &str) {
+        match kind {
+            "begin" | "report" => {
+                self.tokens.insert(token.to_string());
+                self.progress_seen = true;
+                self.progress_ready = false;
+            }
+            "end" => {
+                self.tokens.remove(token);
+                self.progress_seen = true;
+                if self.tokens.is_empty() {
+                    self.progress_ready = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn note_server_status(&mut self, health: &str, quiescent: bool) {
+        self.ra_seen = true;
+        self.ra_ready = health == "ok" && quiescent;
+    }
+
+    fn ready(&self) -> bool {
+        (self.ra_seen && self.ra_ready) || (!self.ra_seen && self.progress_seen && self.progress_ready)
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+fn token_str(v: Option<&Value>) -> Option<String> {
+    match v {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 pub struct ClientInner {
     stdin: Mutex<Option<ChildStdin>>,
     pending: Mutex<HashMap<i64, oneshot::Sender<LspResult<Value>>>>,
@@ -33,6 +85,7 @@ pub struct ClientInner {
     stderr_tail: Arc<std::sync::Mutex<String>>,
     child: Mutex<Option<Child>>,
     pub pid: u32,
+    readiness: std::sync::Mutex<Readiness>,
 }
 
 pub struct LspClient {
@@ -48,6 +101,21 @@ pub struct LspClient {
 impl LspClient {
     pub fn pid(&self) -> u32 { self.inner.pid }
     pub fn is_alive(&self) -> bool { self.inner.alive.load(Ordering::SeqCst) }
+
+    /// True when the server has signalled that its workspace index is ready
+    /// ($/progress completed, or rust-analyzer serverStatus healthy+quiescent).
+    /// False also means "never signalled" — callers bound retries by time.
+    pub fn index_ready(&self) -> bool {
+        self.is_alive() && self.inner.readiness.lock().unwrap().ready()
+    }
+
+    fn note_progress(&self, token: &str, kind: &str) {
+        self.inner.readiness.lock().unwrap().note_progress(token, kind);
+    }
+
+    fn note_server_status(&self, health: &str, quiescent: bool) {
+        self.inner.readiness.lock().unwrap().note_server_status(health, quiescent);
+    }
     pub fn stderr_tail(&self) -> String {
         self.inner.stderr_tail.lock().unwrap().clone()
     }
@@ -80,6 +148,7 @@ impl LspClient {
 
     /// Kill + reap the child (if still held) and fail all pending requests.
     pub async fn kill_child(&self) {
+        self.inner.readiness.lock().unwrap().reset();
         self.inner.alive.store(false, Ordering::SeqCst);
         let child = { self.inner.child.lock().await.take() };
         if let Some(mut c) = child {
@@ -363,6 +432,7 @@ pub async fn spawn_client(spec: SpawnSpec, diagnostics: Arc<DiagnosticsStore>) -
         stderr_tail: stderr_tail.clone(),
         child: Mutex::new(Some(child)),
         pid,
+        readiness: std::sync::Mutex::new(Readiness::default()),
     });
     let client = Arc::new(LspClient {
         caps_cell: std::sync::Mutex::new(None),
@@ -433,7 +503,8 @@ pub async fn spawn_client(spec: SpawnSpec, diagnostics: Arc<DiagnosticsStore>) -
                 "hover": {"contentFormat": ["markdown", "plaintext"]},
                 "references": {"dynamicRegistration": false}
             },
-            "workspace": {"configuration": true, "workspaceFolders": true, "symbol": {"dynamicRegistration": false}}
+            "workspace": {"configuration": true, "workspaceFolders": true, "symbol": {"dynamicRegistration": false}},
+            "window": {"workDoneProgress": true}
         },
         "trace": "off"
     });
@@ -501,6 +572,19 @@ async fn handle_message(client: &Arc<LspClient>, msg: Value) {
                     let diags = params.get("diagnostics").and_then(|d| d.as_array()).cloned().unwrap_or_default();
                     client.diagnostics.publish(&client.server_id, &client.root, &uri, with_uri(diags, &uri));
                 }
+            } else if m == "$/progress" {
+                if let Some(params) = msg.get("params") {
+                    let kind = params.get("value").and_then(|v| v.get("kind")).and_then(|k| k.as_str()).unwrap_or("");
+                    if let Some(tok) = token_str(params.get("token")) {
+                        client.note_progress(&tok, kind);
+                    }
+                }
+            } else if m == "rust-analyzer/serverStatus" {
+                if let Some(params) = msg.get("params") {
+                    let health = params.get("health").and_then(|h| h.as_str()).unwrap_or("");
+                    let quiescent = params.get("quiescent").and_then(|q| q.as_bool()).unwrap_or(false);
+                    client.note_server_status(health, quiescent);
+                }
             } else if m == "window/logMessage" {
                 if let Some(p) = msg.get("params").and_then(|p| p.get("message")).and_then(|m| m.as_str()) {
                     crate::log(&format!("[{}] {p}", client.server_id));
@@ -559,7 +643,13 @@ fn server_request_result(client: &LspClient, method: &str, msg: &Value) -> Optio
             Some(json!([{"uri": paths::to_file_uri(&client.root), "name": client.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "workspace".to_string())}]))
         }
         // Known no-op requests some servers send despite dynamicRegistration:false.
-        "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" => Some(Value::Null),
+        "window/workDoneProgress/create" => {
+            if let Some(tok) = token_str(msg.get("params").and_then(|p| p.get("token"))) {
+                client.note_progress(&tok, "begin");
+            }
+            Some(Value::Null)
+        }
+        "client/registerCapability" | "client/unregisterCapability" => Some(Value::Null),
         "workspace/applyEdit" => Some(json!({"applied": false})),
         _ => None,
     }
@@ -585,4 +675,36 @@ pub fn validate_position(text: &str, line: u64, character: u64) -> LspResult<()>
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::Readiness;
+
+    #[test]
+    fn readiness_state_machine() {
+        let mut r = Readiness::default();
+        assert!(!r.ready(), "never signalled = not ready (unknown)");
+        r.note_progress("t1", "begin");
+        assert!(!r.ready());
+        r.note_progress("t1", "report");
+        assert!(!r.ready());
+        r.note_progress("t1", "end");
+        assert!(r.ready(), "progress end with no tokens left = ready");
+        r.note_progress("t2", "begin");
+        assert!(!r.ready(), "new progress invalidates readiness");
+        r.note_progress("unknown-token", "end");
+        assert!(!r.ready(), "t2 still outstanding");
+        r.note_progress("t2", "end");
+        assert!(r.ready());
+        // rust-analyzer serverStatus overrides generic progress.
+        r.note_server_status("error", false);
+        assert!(!r.ready(), "RA error health is authoritative over progress-ready");
+        r.note_server_status("ok", false);
+        assert!(!r.ready(), "ok but not quiescent = still indexing");
+        r.note_server_status("ok", true);
+        assert!(r.ready());
+        r.reset();
+        assert!(!r.ready());
+    }
 }

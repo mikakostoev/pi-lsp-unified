@@ -31,6 +31,7 @@ pub struct HandleInfo {
     pub requests: u64,
     pub errors: u64,
     pub last_error: Option<String>,
+    pub index_ready: bool,
 }
 
 struct Handle {
@@ -411,6 +412,20 @@ impl Manager {
         Ok(())
     }
 
+    /// Passive lookup of a live client for (serverId, root) — never spawns.
+    /// Follows the note_request lock discipline (clone handle, drop the
+    /// global map guard before locking the per-key handle).
+    pub async fn client_for(&self, server_id: &str, root: &Path) -> Option<Arc<LspClient>> {
+        let key = server_key(server_id, root);
+        let handle = { self.handles.lock().await.get(&key).cloned() }?;
+        let h = handle.lock().await;
+        h.client.clone()
+    }
+
+    pub async fn index_ready(&self, server_id: &str, root: &Path) -> Option<bool> {
+        self.client_for(server_id, root).await.map(|c| c.index_ready())
+    }
+
     pub async fn note_request(&self, key: &ServerKey) {
         // Clone the Arc and drop the map guard BEFORE awaiting the per-key
         // lock: holding the global map lock across that await would block
@@ -553,6 +568,7 @@ impl Manager {
                         requests: 0,
                         errors: 0,
                         last_error: None,
+                        index_ready: false,
                         key: key.clone(),
                     });
                     continue;
@@ -569,6 +585,7 @@ impl Manager {
                 requests: h.requests,
                 errors: h.errors,
                 last_error: h.last_error.clone(),
+                index_ready: h.client.as_ref().map(|c| c.index_ready()).unwrap_or(false),
                 key: key.clone(),
             });
         }

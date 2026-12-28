@@ -18,7 +18,7 @@ use crate::trust::TrustStore;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
@@ -27,6 +27,49 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const NAV_TIMEOUT_MS: u64 = 15_000;
 const WS_TIMEOUT_MS: u64 = 20_000;
+
+/// Cold-start backoff for by-name LSP lookups: a freshly spawned server may
+/// answer workspace/symbol and navigation empty until its index catches up
+/// with the just-synced document. Re-ask with growing pauses under one
+/// total budget, and stop early once the server signals index-readiness.
+const COLD_BACKOFF_MS: &[u64] = &[200, 400, 800, 1600];
+const COLD_BUDGET_MS: u64 = 4000;
+
+async fn cold_sleep(step: &mut usize, deadline: Instant) -> bool {
+    if *step >= COLD_BACKOFF_MS.len() {
+        return false;
+    }
+    let now = Instant::now();
+    if now >= deadline {
+        return false;
+    }
+    let d = Duration::from_millis(COLD_BACKOFF_MS[*step]).min(deadline.duration_since(now));
+    *step += 1;
+    tokio::time::sleep(d).await;
+    true
+}
+
+/// How an unavailable-LSP outcome is labelled. None = not a fallback case:
+/// real errors propagate instead of being masked by text results.
+fn fallback_state(code: &str) -> Option<&'static str> {
+    match code {
+        "NOT_INSTALLED" => Some("not_installed"),
+        "SERVER_NOT_READY" => Some("server_not_ready"),
+        "UNSUPPORTED" | "NOT_FOUND" => Some("unavailable"),
+        _ => None,
+    }
+}
+
+/// NOT_FOUND is overloaded: "no language server configured for X" is real
+/// unavailability (fallback OK), but unknown serverId / missing file are
+/// caller errors that must propagate, not be papered over with text hits.
+fn is_caller_not_found(e: &LspError) -> bool {
+    e.code == "NOT_FOUND" && !e.message.contains("no language server configured")
+}
+
+fn total_of(res: &Value) -> u64 {
+    res.get("details").and_then(|d| d.get("total")).and_then(|t| t.as_u64()).unwrap_or(0)
+}
 
 pub struct Daemon {
     pub manager: Arc<Manager>,
@@ -785,7 +828,9 @@ impl Daemon {
         let mut lsp_result: Option<Value> = None;
         let mut lsp_error: Option<LspError> = None;
         let mut lsp_empty = false;
+        let mut lsp_symbol_not_found = false;
         let mut lsp_skipped = false;
+        let cold_deadline = Instant::now() + Duration::from_millis(COLD_BUDGET_MS);
         let mut empty_root = text_root.clone();
 
         if let (Some(file), Some(line), Some(ch)) = (&opt_file, opt_line, opt_char) {
@@ -808,14 +853,14 @@ impl Daemon {
             lsp_skipped = true;
         } else {
             let ident = identifier.clone().unwrap();
-            match self.resolve_symbol_by_name(&ident, server_id_req.as_deref(), opt_file.as_deref()).await {
+            match self.resolve_symbol_by_name(&ident, server_id_req.as_deref(), opt_file.as_deref(), cold_deadline).await {
                 Err(e) => lsp_error = Some(e),
                 Ok((cands, server, root)) => {
                     server_known = server.clone();
                     candidates = cands.len();
                     if cands.is_empty() {
                         empty_root = root.clone();
-                        lsp_empty = true;
+                        lsp_symbol_not_found = true;
                     } else if kind == "definition" {
                         // Workspace-symbol locations already ARE the definitions.
                         let mut items = cands.clone();
@@ -869,29 +914,43 @@ impl Daemon {
                             (Some(fpath), Some(line), Some(ch)) => {
                                 let p2 = json!({"file": fpath, "line": line, "character": ch, "includeDeclaration": include_decl});
                                 match self.locations_tool(&p2, kind).await {
-                                    Ok(res) if res.get("details").and_then(|d| d.get("total")).and_then(|t| t.as_u64()).unwrap_or(0) == 0 => {
-                                        // Cold server may not have indexed the synced
-                                        // document yet (observed with pyright): retry
-                                        // once after a short wait before declaring empty.
-                                        tokio::time::sleep(Duration::from_millis(500)).await;
-                                        match self.locations_tool(&p2, kind).await {
-                                            Ok(res2) if res2.get("details").and_then(|d| d.get("total")).and_then(|t| t.as_u64()).unwrap_or(0) > 0 => {
-                                                server_known = res2.get("details").and_then(|d| d.get("serverId")).and_then(|v| v.as_str()).unwrap_or(&server).to_string();
-                                                lsp_result = Some(res2);
+                                    Ok(first) if total_of(&first) == 0 => {
+                                        // Cold-start backoff: a freshly spawned server
+                                        // may not have indexed the synced document yet.
+                                        // Re-ask with growing pauses until the server
+                                        // signals readiness or the budget runs out;
+                                        // only then is empty a genuine answer.
+                                        let mut step = 0usize;
+                                        let mut current = first;
+                                        while total_of(&current) == 0 {
+                                            let ready = self.manager.index_ready(&server, &root).await.unwrap_or(false);
+                                            if ready || !cold_sleep(&mut step, cold_deadline).await {
+                                                break;
                                             }
-                                            Ok(_) => lsp_empty = true,
-                                            Err(e) => lsp_error = Some(e),
+                                            match self.locations_tool(&p2, kind).await {
+                                                Ok(r2) if total_of(&r2) > 0 => {
+                                                    server_known = r2.get("details").and_then(|d| d.get("serverId")).and_then(|v| v.as_str()).unwrap_or(&server).to_string();
+                                                    lsp_result = Some(r2);
+                                                    break;
+                                                }
+                                                Ok(r2) => current = r2,
+                                                Err(e) => {
+                                                    lsp_error = Some(e);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if lsp_result.is_none() && lsp_error.is_none() {
+                                            lsp_empty = true;
                                         }
                                     }
                                     Ok(res) => {
-                                        {
-                                            server_known = res.get("details").and_then(|d| d.get("serverId")).and_then(|v| v.as_str()).unwrap_or(&server).to_string();
-                                            lsp_result = Some(res);
-                                        }
+                                        server_known = res.get("details").and_then(|d| d.get("serverId")).and_then(|v| v.as_str()).unwrap_or(&server).to_string();
+                                        lsp_result = Some(res);
                                     }
                                     Err(e) => lsp_error = Some(e),
                                 }
-                            }
+                                }
                             _ => lsp_empty = true,
                         }
                     }
@@ -926,7 +985,7 @@ impl Daemon {
 
         // Empty LSP result is a valid answer, not a failure: return it as-is
         // (state=empty) and do NOT run text search behind the caller's back.
-        if lsp_empty {
+        if lsp_empty || lsp_symbol_not_found {
             let file_for_details = opt_file.clone().unwrap_or_default();
             let mut details = details_page("codeSearch", &server_known, &empty_root, &file_for_details, vec![], 0, 0, None);
             let shown_name = identifier.clone().unwrap_or_else(|| query.clone());
@@ -936,21 +995,28 @@ impl Daemon {
                 obj.insert("query".to_string(), json!(query));
                 obj.insert("identifier".to_string(), identifier.as_ref().map(|i| json!(i)).unwrap_or(Value::Null));
                 obj.insert("serverId".to_string(), json!(server_known));
-                obj.insert("lspStatus".to_string(), json!({"state": "empty", "serverId": server_known}));
+                obj.insert("lspStatus".to_string(), json!({"state": if lsp_symbol_not_found { "symbol_not_found" } else { "empty" }, "serverId": server_known}));
                 obj.insert("fallback".to_string(), json!({"used": false}));
                 obj.insert("ambiguous".to_string(), json!(false));
                 obj.insert("candidates".to_string(), json!(candidates));
             }
-            let text = format!("[route: lsp/{kind} via {server_known}] Found 0 {kind} results for \"{shown_name}\" (empty result from LSP — a valid answer, not an error; no text fallback was run).");
+            let text = if lsp_symbol_not_found {
+                format!("[route: lsp/{kind} via {server_known}] Found 0 {kind} results for \"{shown_name}\" (symbol_not_found — no exact workspace-symbol candidate; empty result from LSP, a valid answer, not an error; no text fallback was run).")
+            } else {
+                format!("[route: lsp/{kind} via {server_known}] Found 0 {kind} results for \"{shown_name}\" (empty result from LSP — a valid answer, not an error; no text fallback was run).")
+            };
             return Ok(json!({"text": text, "details": details}));
         }
 
-        // Real LSP errors (timeout/crash/protocol/invalid position) propagate
-        // honestly. Only *unavailable* LSP (not installed, not ready, no
-        // server for the file, capability missing) may fall back to text.
+        // Real LSP errors (timeout/crash/protocol/invalid position) and
+        // caller NOT_FOUNDs (unknown server, missing file) propagate
+        // honestly. Only *unavailable* LSP (not installed, not ready within
+        // the cold-start budget, no server for the file, capability
+        // missing) may fall back to labeled text. Symbol absence never
+        // reaches here: it returned above as symbol_not_found/empty.
         if !lsp_skipped {
             if let Some(e) = &lsp_error {
-                if !matches!(e.code, "NOT_INSTALLED" | "SERVER_NOT_READY" | "NOT_FOUND" | "UNSUPPORTED") {
+                if is_caller_not_found(e) || fallback_state(e.code).is_none() {
                     return Err(lsp_error.take().unwrap());
                 }
             }
@@ -964,20 +1030,19 @@ impl Daemon {
                 json!({"used": true, "reason": "no_identifier"}),
                 "[fallback: text — no identifier could be extracted from the query; matches are unverified text hits]".to_string(),
             )
-        } else if lsp_empty {
-            (
-                "empty",
-                json!({"state": "empty", "serverId": server_known, "message": "LSP returned 0 results"}),
-                json!({"used": true, "reason": "lsp_empty"}),
-                format!("[fallback: text — LSP {kind} returned 0 results (empty, not an error); matches are unverified text hits]"),
-            )
         } else {
-            let e = lsp_error.expect("code_search: error outcome must carry an error");
+            let e = match &lsp_error {
+                Some(e) => e,
+                None => return Err(LspError::protocol("code_search: internal outcome without error, result, or empty marker")),
+            };
+            let st = fallback_state(e.code).unwrap_or("unavailable");
+            let code = e.code.to_string();
+            let message = e.message.clone();
             (
-                "error",
-                json!({"state": "unavailable", "code": e.code, "message": e.message, "serverId": server_known}),
-                json!({"used": true, "reason": e.code}),
-                format!("[fallback: text — LSP unavailable: {} {}; matches are unverified text hits]", e.code, e.message),
+                st,
+                json!({"state": st, "code": code, "message": message, "serverId": server_known}),
+                json!({"used": true, "reason": code.clone()}),
+                format!("[fallback: text — LSP unavailable ({st}): {code} {message}; matches are unverified text hits]"),
             )
         };
         let needle = identifier.clone().unwrap_or_else(|| fallback_query.clone());
@@ -1033,22 +1098,25 @@ impl Daemon {
     /// workspace/symbol with one cold-start retry: a freshly spawned server
     /// that just received didOpen may not have indexed the document yet and
     /// answers empty; a short wait + one retry avoids a false "empty".
-    async fn workspace_symbol_query(&self, client: &crate::client::LspClient, identifier: &str) -> LspResult<Vec<Value>> {
+    async fn workspace_symbol_query(&self, client: &crate::client::LspClient, identifier: &str, deadline: Instant) -> LspResult<Vec<Value>> {
         let result = client.request("workspace/symbol", json!({"query": identifier}), WS_TIMEOUT_MS).await?;
-        let items = normalize_workspace_symbols(&result);
-        if !items.is_empty() {
-            return Ok(items);
+        let mut items = normalize_workspace_symbols(&result);
+        let mut step = 0usize;
+        while items.is_empty() && !client.index_ready() {
+            if !cold_sleep(&mut step, deadline).await {
+                break;
+            }
+            let result = client.request("workspace/symbol", json!({"query": identifier}), WS_TIMEOUT_MS).await?;
+            items = normalize_workspace_symbols(&result);
         }
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let result = client.request("workspace/symbol", json!({"query": identifier}), WS_TIMEOUT_MS).await?;
-        Ok(normalize_workspace_symbols(&result))
+        Ok(items)
     }
 
     /// Resolve a symbol name to candidate locations via workspace symbols.
     /// Never spawns a server for a bare name (no serverId, no anchor file):
     /// only already-running servers are asked. Returns exact-name matches
     /// (case-insensitive fallback) that carry a usable range.
-    async fn resolve_symbol_by_name(&self, identifier: &str, server_id: Option<&str>, anchor: Option<&Path>) -> LspResult<(Vec<Value>, String, PathBuf)> {
+    async fn resolve_symbol_by_name(&self, identifier: &str, server_id: Option<&str>, anchor: Option<&Path>, deadline: Instant) -> LspResult<(Vec<Value>, String, PathBuf)> {
         let cfg = self.manager.effective_config();
         let mut all: Vec<Value> = Vec::new();
         let mut used_server = String::new();
@@ -1061,7 +1129,7 @@ impl Daemon {
                 return Err(LspError::unsupported(format!("server '{sid}' does not support workspace symbols")));
             }
             used_server = def.id.clone();
-            all = self.workspace_symbol_query(&client, identifier).await?;
+            all = self.workspace_symbol_query(&client, identifier, deadline).await?;
         } else if let Some(file) = anchor {
             let prep = self.manager.prepare_file(file).await?;
             if !prep.client.capability("workspaceSymbolProvider") {
@@ -1071,7 +1139,7 @@ impl Daemon {
             self.manager.sync_prepared(&prep, false).await?;
             used_server = prep.def.id.clone();
             root_used = prep.root.clone();
-            all = self.workspace_symbol_query(&prep.client, identifier).await?;
+            all = self.workspace_symbol_query(&prep.client, identifier, deadline).await?;
         } else {
             let mut any_running = false;
             let mut last_err: Option<LspError> = None;
@@ -1091,11 +1159,11 @@ impl Daemon {
                 if !client.capability("workspaceSymbolProvider") {
                     continue;
                 }
-                match client.request("workspace/symbol", json!({"query": identifier}), WS_TIMEOUT_MS).await {
-                    Ok(result) => {
+                match self.workspace_symbol_query(&client, identifier, deadline).await {
+                    Ok(items) => {
                         used_server = def.id.clone();
                         root_used = h.key.1.clone();
-                        all.extend(normalize_workspace_symbols(&result));
+                        all.extend(items);
                     }
                     Err(e) => last_err = Some(e),
                 }

@@ -268,9 +268,291 @@ fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '$'
 }
 
+// ---------------------------------------------------------------------------
+// Gitignore support (subset): `!` negation, dir-only `/`, anchored `/` or
+// interior-slash patterns, basename patterns, `**` segments. No character
+// classes or backslash escapes mid-pattern (glob_match is literal there).
+// ---------------------------------------------------------------------------
+
+const MAX_GITIGNORE_BYTES: u64 = 256 * 1024;
+
+#[derive(Clone)]
+struct IgnoreRule {
+    base: PathBuf,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    segs: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+struct RuleSet {
+    rules: Vec<IgnoreRule>,
+    has_negation: bool,
+}
+
+type RuleStack = std::sync::Arc<Vec<RuleSet>>;
+
+fn parse_gitignore(base: &Path, text: &str) -> RuleSet {
+    let mut rs = RuleSet::default();
+    for raw in text.lines() {
+        let mut line = raw.trim_end().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        let mut escaped = false;
+        if line.starts_with("\\#") || line.starts_with("\\!") {
+            line.remove(0);
+            escaped = true;
+        }
+        if !escaped && line.starts_with('#') {
+            continue;
+        }
+        let mut negated = false;
+        if !escaped && line.starts_with('!') {
+            negated = true;
+            line.remove(0);
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut dir_only = false;
+        if let Some(stripped) = line.strip_suffix('/') {
+            dir_only = true;
+            line = stripped.to_string();
+        }
+        let mut anchored = false;
+        if let Some(stripped) = line.strip_prefix('/') {
+            anchored = true;
+            line = stripped.to_string();
+        }
+        if line.contains('/') {
+            anchored = true;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let segs: Vec<String> = line.split('/').filter(|seg| !seg.is_empty()).map(|seg| seg.to_string()).collect();
+        if segs.is_empty() {
+            continue;
+        }
+        if negated {
+            rs.has_negation = true;
+        }
+        rs.rules.push(IgnoreRule { base: base.to_path_buf(), negated, dir_only, anchored, segs });
+    }
+    rs
+}
+
+fn load_ruleset_file(base: &Path, file: &Path) -> Option<RuleSet> {
+    let meta = std::fs::metadata(file).ok()?;
+    if meta.len() > MAX_GITIGNORE_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(file).ok()?;
+    let rs = parse_gitignore(base, &text);
+    if rs.rules.is_empty() { None } else { Some(rs) }
+}
+
+fn load_ruleset(dir: &Path) -> Option<RuleSet> {
+    load_ruleset_file(dir, &dir.join(".gitignore"))
+}
+
+fn git_dir_for(repo: &Path) -> Option<PathBuf> {
+    let dot = repo.join(".git");
+    if dot.is_dir() {
+        return Some(dot);
+    }
+    if dot.is_file() {
+        let text = std::fs::read_to_string(&dot).ok()?;
+        let target = text.trim().strip_prefix("gitdir:")?.trim();
+        let p = PathBuf::from(target);
+        return Some(if p.is_absolute() { p } else { repo.join(p) });
+    }
+    None
+}
+
+fn exclude_ruleset(repo: &Path) -> Option<RuleSet> {
+    let gd = git_dir_for(repo)?;
+    load_ruleset_file(repo, &gd.join("info").join("exclude"))
+}
+
+/// Rules from repo ancestors of `root` (excluding root itself, which is
+/// loaded when the walker pops it): `.git/info/exclude` first (lowest
+/// precedence), then `.gitignore` files shallow→deep.
+fn initial_stack(root: &Path) -> RuleStack {
+    let mut sets: Vec<RuleSet> = Vec::new();
+    if let Some(repo) = crate::paths::find_project_root(root, &[".git"]) {
+        if let Some(ex) = exclude_ruleset(&repo) {
+            sets.push(ex);
+        }
+        let mut chain: Vec<PathBuf> = Vec::new();
+        let mut cur: Option<&Path> = Some(root);
+        while let Some(d) = cur {
+            chain.push(d.to_path_buf());
+            if d == repo.as_path() {
+                break;
+            }
+            cur = d.parent();
+        }
+        chain.reverse();
+        for d in &chain {
+            if let Some(rs) = load_ruleset(d) {
+                sets.push(rs);
+            }
+        }
+    }
+    std::sync::Arc::new(sets)
+}
+
+fn stack_has_negation(stack: &RuleStack) -> bool {
+    stack.iter().any(|rs| rs.has_negation)
+}
+
+fn match_segs(pat: &[String], path: &[String]) -> bool {
+    fn rec(pat: &[String], path: &[String], pi: usize, si: usize, memo: &mut std::collections::HashMap<(usize, usize), bool>) -> bool {
+        if let Some(v) = memo.get(&(pi, si)) {
+            return *v;
+        }
+        let res = if pi == pat.len() {
+            si == path.len()
+        } else if pat[pi] == "**" {
+            if pi == pat.len() - 1 {
+                si < path.len() // trailing ** requires at least one segment
+            } else {
+                (si..=path.len()).any(|k| rec(pat, path, pi + 1, k, memo))
+            }
+        } else if si < path.len() && crate::paths::glob_match(&pat[pi], &path[si]) {
+            rec(pat, path, pi + 1, si + 1, memo)
+        } else {
+            false
+        };
+        memo.insert((pi, si), res);
+        res
+    }
+    let mut memo = std::collections::HashMap::new();
+    rec(pat, path, 0, 0, &mut memo)
+}
+
+fn rule_matches(rule: &IgnoreRule, path: &Path, is_dir: bool) -> bool {
+    let rel = match path.strip_prefix(&rule.base) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    if rel.as_os_str().is_empty() {
+        return false;
+    }
+    let segs: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    if segs.is_empty() {
+        return false;
+    }
+    if !rule.anchored {
+        // Single-segment pattern: matches any segment; a final-segment
+        // match counts only for non-dir patterns (or dir candidates),
+        // non-final segments are ancestor dirs and always count.
+        let pat = &rule.segs[0];
+        for (i, seg) in segs.iter().enumerate() {
+            let is_final = i == segs.len() - 1;
+            let counts = if is_final { !rule.dir_only || is_dir } else { true };
+            if counts && crate::paths::glob_match(pat, seg) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // Anchored: full relative path or any ancestor prefix (proper prefixes
+    // are directories by construction).
+    for k in 1..=segs.len() {
+        let is_full = k == segs.len();
+        if is_full && rule.dir_only && !is_dir {
+            continue;
+        }
+        if match_segs(&rule.segs, &segs[..k]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ignored(stack: &RuleStack, path: &Path, is_dir: bool) -> bool {
+    let mut ignored = false;
+    for rs in stack.iter() {
+        for rule in &rs.rules {
+            if rule_matches(rule, path, is_dir) {
+                ignored = !rule.negated;
+            }
+        }
+    }
+    ignored
+}
+
+fn scan_file(path: &Path, needle_trim: &str, needle_lower: &str, whole_word: bool, items: &mut Vec<Value>) {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    if meta.len() > MAX_TEXT_FILE_BYTES {
+        return;
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let probe = &bytes[..bytes.len().min(8192)];
+    if probe.contains(&0) {
+        return; // binary
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let uri = crate::paths::to_file_uri(path);
+    for (lineno, line) in text.lines().enumerate() {
+        if items.len() >= MAX_TEXT_RESULTS {
+            break;
+        }
+        // One item per matching line (first occurrence).
+        let mut search_from = 0usize;
+        let mut found: Option<usize> = None;
+        while let Some(rel) = find_ascii_ci(&line[search_from..], needle_lower) {
+            let idx = search_from + rel;
+            if whole_word {
+                let before_ok = line[..idx].chars().next_back().map(|c| !is_word_char(c)).unwrap_or(true);
+                let after_idx = idx + needle_trim.len();
+                let after_ok = line[after_idx.min(line.len())..]
+                    .chars()
+                    .next()
+                    .map(|c| !is_word_char(c))
+                    .unwrap_or(true);
+                if before_ok && after_ok {
+                    found = Some(idx);
+                    break;
+                }
+                search_from = idx + 1;
+            } else {
+                found = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = found {
+            let character = crate::paths::utf16_len(&line[..idx]) as u64;
+            let end_char = character + crate::paths::utf16_len(needle_lower) as u64;
+            let snippet: String = line.trim().chars().take(200).collect();
+            items.push(json!({
+                "uri": uri,
+                "range": {
+                    "start": {"line": lineno as u64, "character": character},
+                    "end": {"line": lineno as u64, "character": end_char}
+                },
+                "text": snippet,
+                "source": "text",
+            }));
+        }
+    }
+}
+
 /// Bounded literal text search. `whole_word` (used for semantic fallback)
 /// requires the match to be flanked by non-identifier chars so `hello`
-/// does not hit `helloWorld`. Returns normalized items
+/// does not hit `helloWorld`. Honors `.gitignore` (repo ancestors, nested
+/// files, `.git/info/exclude`) plus the hard skip list. An explicit
+/// single-file root bypasses ignore rules. Returns normalized items
 /// `{uri, range, text, source:"text"}` sorted by (uri, line, character).
 pub fn text_search(root: &Path, needle: &str, whole_word: bool) -> Vec<Value> {
     let needle_trim = needle.trim();
@@ -278,15 +560,41 @@ pub fn text_search(root: &Path, needle: &str, whole_word: bool) -> Vec<Value> {
         return Vec::new();
     }
     let needle_lower = needle_trim.to_ascii_lowercase();
+    let canonical_root = crate::paths::canonical(root);
+
+    // Explicit single file: search it directly, bypassing ignore rules.
+    if let Ok(m) = std::fs::symlink_metadata(&canonical_root) {
+        if m.file_type().is_symlink() {
+            return Vec::new();
+        }
+        if m.is_file() {
+            let mut items = Vec::new();
+            scan_file(&canonical_root, needle_trim, &needle_lower, whole_word, &mut items);
+            return items;
+        }
+    }
+
     let mut items: Vec<Value> = Vec::new();
     let mut files_read = 0usize;
     let mut entries_seen = 0usize;
 
-    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack: Vec<(PathBuf, RuleStack)> = vec![(canonical_root.clone(), initial_stack(&canonical_root))];
+    while let Some((dir, inherited)) = stack.pop() {
         if items.len() >= MAX_TEXT_RESULTS {
             break;
         }
+        // This directory's own rules apply to its subtree.
+        let mut sets: Vec<RuleSet> = (*inherited).clone();
+        if dir.join(".git").exists() {
+            if let Some(ex) = exclude_ruleset(&dir) {
+                sets.push(ex);
+            }
+        }
+        if let Some(rs) = load_ruleset(&dir) {
+            sets.push(rs);
+        }
+        let stack2: RuleStack = std::sync::Arc::new(sets);
+
         let mut entries: Vec<PathBuf> = match std::fs::read_dir(&dir) {
             Ok(rd) => rd.filter_map(|e| e.ok().map(|e| e.path())).collect(),
             Err(_) => continue,
@@ -309,74 +617,25 @@ pub fn text_search(root: &Path, needle: &str, whole_word: bool) -> Vec<Value> {
             }
             if ft.is_dir() {
                 let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                if !is_skipped_dir(&name) {
-                    stack.push(path);
+                if is_skipped_dir(&name) {
+                    continue;
                 }
+                // Prune ignored dirs unless a negation somewhere in the
+                // inherited rules could re-include contents below.
+                if is_ignored(&stack2, &path, true) && !stack_has_negation(&stack2) {
+                    continue;
+                }
+                stack.push((path, stack2.clone()));
                 continue;
             }
             if !ft.is_file() || files_read >= MAX_TEXT_FILES {
                 continue;
             }
-            let meta = match std::fs::metadata(&path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            if meta.len() > MAX_TEXT_FILE_BYTES {
+            if is_ignored(&stack2, &path, false) {
                 continue;
             }
-            let bytes = match std::fs::read(&path) {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
             files_read += 1;
-            let probe = &bytes[..bytes.len().min(8192)];
-            if probe.contains(&0) {
-                continue; // binary
-            }
-            let text = String::from_utf8_lossy(&bytes);
-            let uri = crate::paths::to_file_uri(&path);
-            for (lineno, line) in text.lines().enumerate() {
-                if items.len() >= MAX_TEXT_RESULTS {
-                    break;
-                }
-                // One item per matching line (first occurrence).
-                let mut search_from = 0usize;
-                let mut found: Option<usize> = None;
-                while let Some(rel) = find_ascii_ci(&line[search_from..], &needle_lower) {
-                    let idx = search_from + rel;
-                    if whole_word {
-                        let before_ok = line[..idx].chars().next_back().map(|c| !is_word_char(c)).unwrap_or(true);
-                        let after_idx = idx + needle_trim.len();
-                        let after_ok = line[after_idx.min(line.len())..]
-                            .chars()
-                            .next()
-                            .map(|c| !is_word_char(c))
-                            .unwrap_or(true);
-                        if before_ok && after_ok {
-                            found = Some(idx);
-                            break;
-                        }
-                        search_from = idx + 1;
-                    } else {
-                        found = Some(idx);
-                        break;
-                    }
-                }
-                if let Some(idx) = found {
-                    let character = crate::paths::utf16_len(&line[..idx]) as u64;
-                    let end_char = character + crate::paths::utf16_len(&needle_lower) as u64;
-                    let snippet: String = line.trim().chars().take(200).collect();
-                    items.push(json!({
-                        "uri": uri,
-                        "range": {
-                            "start": {"line": lineno as u64, "character": character},
-                            "end": {"line": lineno as u64, "character": end_char}
-                        },
-                        "text": snippet,
-                        "source": "text",
-                    }));
-                }
-            }
+            scan_file(&path, needle_trim, &needle_lower, whole_word, &mut items);
         }
     }
     items.sort_by(|a, b| {
@@ -449,4 +708,86 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn gitignore_match_table() {
+        let base = PathBuf::from("/repo");
+        let rs = parse_gitignore(&base, "*.log\n!keep.log\n/build\ndocs/*.md\n**/*.tmp\na/**/b.txt\nfoo/\ngen/**\n");
+        let stack: RuleStack = std::sync::Arc::new(vec![rs]);
+        let f = |p: &str| is_ignored(&stack, Path::new(p), false);
+        let d = |p: &str| is_ignored(&stack, Path::new(p), true);
+        assert!(f("/repo/x.log"));
+        assert!(f("/repo/deep/x.log"));
+        assert!(!f("/repo/keep.log"), "negation wins");
+        assert!(!f("/repo/deep/keep.log"));
+        assert!(d("/repo/build"));
+        assert!(!d("/repo/src/build"), "anchored /build does not match nested");
+        assert!(f("/repo/docs/a.md"));
+        assert!(!f("/repo/docs/sub/a.md"), "anchored docs/*.md stays one level");
+        assert!(f("/repo/a.tmp"));
+        assert!(f("/repo/x/y/a.tmp"));
+        assert!(f("/repo/a/b.txt"), "** matches zero segments");
+        assert!(f("/repo/a/x/y/b.txt"));
+        assert!(d("/repo/foo"));
+        assert!(!f("/repo/foo"), "dir-only pattern does not match a file");
+        assert!(f("/repo/foo/bar.txt"), "ignored dir ignores contents");
+        assert!(f("/repo/gen/deep.txt"));
+        assert!(!f("/repo/src/main.rs"));
+    }
+
+    fn hit_names(items: &[Value]) -> std::collections::HashSet<String> {
+        items.iter().map(|it| {
+            let uri = it["uri"].as_str().unwrap_or("");
+            uri.rsplit('/').next().unwrap_or(uri).to_string()
+        }).collect()
+    }
+
+    #[test]
+    fn text_search_gitignore_tree() {
+        let root = temp_tree("gitignore");
+        std::fs::write(root.join(".gitignore"), "*.log\n!keep.log\nout/\n!out/keep.txt\n/root-only.txt\ngen/**\n").unwrap();
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        std::fs::create_dir_all(root.join("gen")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/.gitignore"), "local.txt\n").unwrap();
+        for rel in ["a.txt", "x.log", "keep.log", "out/skip.txt", "out/keep.txt", "root-only.txt", "sub/root-only.txt", "gen/deep.txt", "sub/local.txt", "sub/other.txt"] {
+            std::fs::write(root.join(rel), "MARKER line\n").unwrap();
+        }
+        let hits = text_search(&root, "MARKER", false);
+        let names: std::collections::HashSet<String> = hits.iter().map(|it| {
+            let uri = it["uri"].as_str().unwrap_or("");
+            uri.strip_prefix(&format!("file://{}", crate::paths::canonical(&root).display())).unwrap_or(uri).trim_start_matches('/').to_string()
+        }).collect();
+        let expected: std::collections::HashSet<String> = ["a.txt", "keep.log", "out/keep.txt", "sub/root-only.txt", "sub/other.txt"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(names, expected, "gitignore-filtered hits");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn text_search_ancestor_and_exclude() {
+        let repo = temp_tree("ancestor");
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        std::fs::write(repo.join(".git/info/exclude"), "*.tmp\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(".gitignore"), "local.txt\n").unwrap();
+        for rel in ["a.tmp", "a.log", "local.txt", "b.txt"] {
+            std::fs::write(sub.join(rel), "MARKER\n").unwrap();
+        }
+        let hits = text_search(&sub, "MARKER", false);
+        assert_eq!(hit_names(&hits), std::collections::HashSet::from(["b.txt".to_string()]), "ancestor + exclude + nested rules");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn text_search_single_file_bypasses_ignore() {
+        let root = temp_tree("singlefile");
+        std::fs::write(root.join(".gitignore"), "a.rs\n").unwrap();
+        let f = root.join("a.rs");
+        std::fs::write(&f, "MARKER here\n").unwrap();
+        let hits = text_search(&f, "MARKER", false);
+        assert_eq!(hits.len(), 1, "explicit single file bypasses gitignore");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

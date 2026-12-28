@@ -536,7 +536,7 @@ export default function (pi: ExtensionAPI) {
 			mode: Type.Optional(
 				Type.Union([Type.Literal("auto"), Type.Literal("definition"), Type.Literal("references"), Type.Literal("implementations"), Type.Literal("text")], {
 					description:
-						"auto (default): daemon routes by intent; bare symbol name = definition. definition|references|implementations: force semantic LSP. text: force literal text search, starts no server. Empty LSP result is a valid empty answer; unavailable server falls back to labeled text matches.",
+						"auto (default): daemon routes by intent; bare symbol name = definition. definition|references|implementations: force semantic LSP. text: force literal text search (gitignore-aware), starts no server. Empty LSP result and symbol-not-found are valid empty answers; only an unavailable server (not_installed/server_not_ready) falls back to labeled text matches.",
 				}),
 			),
 			filePath: Type.Optional(Type.String({ description: "Anchor file: resolves the right server; with line+column, the exact symbol position (skips name resolution)" })),

@@ -514,7 +514,7 @@ fn code_search_ambiguous_name_returns_candidates_not_a_guess() {
 }
 
 #[test]
-fn code_search_empty_lsp_result_has_no_text_fallback() {
+fn code_search_symbol_not_found_has_no_text_fallback() {
     let (mut d, base, project, _log) = mock_daemon("csempty", vec![], vec![]);
     let main_rs = project.join("src/main.rs");
     std::fs::write(&main_rs, "fn hello() {}\nfn main() { hello(); }\n").unwrap();
@@ -523,8 +523,8 @@ fn code_search_empty_lsp_result_has_no_text_fallback() {
     let r = d.call("codeSearch", json!({"query": "noSuchSymbolXYZ", "mode": "references", "file": main_rs.to_string_lossy()}))
         .expect("empty LSP must be a successful empty answer");
     assert_eq!(r["details"]["route"], "lsp", "{r}");
-    assert_eq!(r["details"]["lspStatus"]["state"], "empty", "{r}");
-    assert!(r["details"]["lspStatus"].get("code").is_none(), "empty must not carry an error code: {r}");
+    assert_eq!(r["details"]["lspStatus"]["state"], "symbol_not_found", "{r}");
+    assert!(r["details"]["lspStatus"].get("code").is_none(), "symbol_not_found must not carry an error code: {r}");
     assert_eq!(r["details"]["fallback"]["used"], false, "{r}");
     assert_eq!(r["details"]["total"], 0, "{r}");
     assert_eq!(r["details"]["items"].as_array().map(|a| a.len()), Some(0), "{r}");
@@ -594,7 +594,7 @@ fn code_search_unavailable_lsp_falls_back_to_labeled_text() {
     let r = d.call("codeSearch", json!({"query": "hello", "mode": "references", "file": f.to_string_lossy()}))
         .expect("unavailable LSP must fall back, not error");
     assert_eq!(r["details"]["route"], "fallback_text", "{r}");
-    assert_eq!(r["details"]["lspStatus"]["state"], "unavailable", "{r}");
+    assert_eq!(r["details"]["lspStatus"]["state"], "not_installed", "{r}");
     assert_eq!(r["details"]["lspStatus"]["code"], "NOT_INSTALLED", "{r}");
     assert_eq!(r["details"]["fallback"]["reason"], "NOT_INSTALLED", "{r}");
     for it in r["details"]["items"].as_array().expect("items") {
@@ -602,6 +602,98 @@ fn code_search_unavailable_lsp_falls_back_to_labeled_text() {
     }
     assert!(r["details"]["total"].as_u64().unwrap_or(0) >= 2, "whole-word text hits expected: {r}");
     assert!(r["text"].as_str().unwrap_or("").contains("NOT_INSTALLED"), "{r}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn code_search_positional_empty_is_empty_not_symbol_not_found() {
+    let (mut d, base, project, _log) = mock_daemon("csposempty", vec![], vec![]);
+    let main_rs = project.join("src/main.rs");
+    std::fs::write(&main_rs, "fn hello() {}\n").unwrap();
+    d.call("documentSymbols", json!({"file": main_rs.to_string_lossy()})).expect("open main");
+    // Position on the `fn` keyword: the mock resolves no word there, and a
+    // positional request that answers 0 is `empty`, not `symbol_not_found`.
+    let r = d.call("codeSearch", json!({"query": "hello", "mode": "definition", "file": main_rs.to_string_lossy(), "line": 0, "character": 0}))
+        .expect("positional empty must succeed as empty");
+    assert_eq!(r["details"]["route"], "lsp", "{r}");
+    assert_eq!(r["details"]["lspStatus"]["state"], "empty", "{r}");
+    assert_eq!(r["details"]["fallback"]["used"], false, "{r}");
+    assert_eq!(r["details"]["total"], 0, "{r}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn code_search_server_not_ready_falls_back_to_labeled_text() {
+    let (mut d, base, project, _log) = mock_daemon("csnotready", vec![], vec![]);
+    let f = project.join("src/main.rs");
+    std::fs::write(&f, "fn hello() {}\nfn main() { hello(); }\n").unwrap();
+    // Bare name, no anchor/serverId, nothing running -> SERVER_NOT_READY.
+    let r = d.call("codeSearch", json!({"query": "hello", "mode": "references"}))
+        .expect("server_not_ready must fall back to labeled text");
+    assert_eq!(r["details"]["route"], "fallback_text", "{r}");
+    assert_eq!(r["details"]["lspStatus"]["state"], "server_not_ready", "{r}");
+    assert_eq!(r["details"]["lspStatus"]["code"], "SERVER_NOT_READY", "{r}");
+    assert_eq!(r["details"]["fallback"]["reason"], "SERVER_NOT_READY", "{r}");
+    assert!(r["details"]["total"].as_u64().unwrap_or(0) >= 1, "{r}");
+    for it in r["details"]["items"].as_array().expect("items") {
+        assert_eq!(it["source"], "text", "{it}");
+    }
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn code_search_skipped_when_no_identifier() {
+    let (mut d, base, project, _log) = mock_daemon("csskipped", vec![], vec![]);
+    let f = project.join("src/main.rs");
+    std::fs::write(&f, "// some phrase here\nfn main() {}\n").unwrap();
+    let r = d.call("codeSearch", json!({"query": "some phrase", "mode": "references"}))
+        .expect("no identifier -> skipped fallback");
+    assert_eq!(r["details"]["route"], "fallback_text", "{r}");
+    assert_eq!(r["details"]["lspStatus"]["state"], "skipped", "{r}");
+    assert_eq!(r["details"]["fallback"]["reason"], "no_identifier", "{r}");
+    assert!(r["text"].as_str().unwrap_or("").contains("some phrase"), "{r}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn code_search_unknown_server_propagates_not_found() {
+    let (mut d, base, _project, _log) = mock_daemon("csunknown", vec![], vec![]);
+    let err = d.call("codeSearch", json!({"query": "hello", "mode": "references", "serverId": "no-such-server"}))
+        .expect_err("unknown serverId is a caller error, not a fallback");
+    assert!(err.contains("NOT_FOUND"), "expected NOT_FOUND propagation, got: {err}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn code_search_cold_workspace_symbol_retries_with_backoff() {
+    let (mut d, base, project, _log) = mock_daemon("cscoldws", vec![("MOCK_LSP_EMPTY_WS_CALLS".into(), "2".into())], vec![]);
+    let main_rs = project.join("src/main.rs");
+    std::fs::write(&main_rs, "fn hello() {}\nfn main() { hello(); }\n").unwrap();
+    d.call("documentSymbols", json!({"file": main_rs.to_string_lossy()})).expect("open main");
+    let r = d.call("codeSearch", json!({"query": "hello", "mode": "definition", "file": main_rs.to_string_lossy()}))
+        .expect("cold workspace/symbol must be retried, not declared empty");
+    assert_eq!(r["details"]["route"], "lsp", "{r}");
+    assert_eq!(r["details"]["total"], 1, "{r}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn code_search_cold_references_hop_retries_with_backoff() {
+    let (mut d, base, project, _log) = mock_daemon("cscoldhop", vec![("MOCK_LSP_EMPTY_LOC_CALLS".into(), "2".into())], vec![]);
+    let (main_rs, refs_rs) = write_main_and_refs(&project);
+    d.call("documentSymbols", json!({"file": main_rs.to_string_lossy()})).expect("open main");
+    d.call("documentSymbols", json!({"file": refs_rs.to_string_lossy()})).expect("open refs");
+    let r = d.call("codeSearch", json!({"query": "hello", "mode": "references", "file": main_rs.to_string_lossy()}))
+        .expect("cold references hop must be retried, not declared empty");
+    assert_eq!(r["details"]["route"], "lsp", "{r}");
+    assert_eq!(r["details"]["lspStatus"]["state"], "ok", "{r}");
+    assert!(r["details"]["total"].as_u64().unwrap_or(0) >= 60, "{r}");
     d.shutdown();
     let _ = std::fs::remove_dir_all(&base);
 }
