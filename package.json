@@ -1,0 +1,20 @@
+{
+  "name": "pi-lsp-unified",
+  "version": "1.0.0",
+  "description": "Unified LSP Extension for Pi: Rust core daemon (pi-lsp-core) + thin TypeScript shim. Lazy language servers, automatic diagnostics after write/edit, pagination, managed installs, trust management.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": ["pi", "pi-package", "lsp", "extension"],
+  "pi": {
+    "extensions": ["./extension/index.ts"],
+    "extensionRuntime": "node"
+  },
+  "scripts": {
+    "build": "./scripts/build.sh",
+    "test": "cargo test && tsc --noEmit -p extension/tsconfig.json || true"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  }
+}

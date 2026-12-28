@@ -1,0 +1,30 @@
+{
+  "installMode": "prompt",
+  "warmup": false,
+  "idleTimeoutMs": 0,
+  "diagnostics": {
+    "afterWriteEdit": true,
+    "waitMs": 1500,
+    "debounceMs": 300,
+    "showClean": false,
+    "maxItems": 20
+  },
+  "pagination": {
+    "pageSize": 25,
+    "maxCacheEntries": 128,
+    "maxCacheSizeMb": 64,
+    "ttlMs": 900000
+  },
+  "servers": {
+    "pyright": {
+      "env": { "PYTHONPATH": "src" }
+    },
+    "rust-analyzer": {
+      "settings": {
+        "rust-analyzer": {
+          "cargo": { "features": "all" }
+        }
+      }
+    }
+  }
+}

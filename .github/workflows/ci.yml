@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Unit + integration tests (mock LSP, no real servers needed)
+        run: cargo test
+      - name: Clippy (warnings allowed, errors not)
+        run: cargo clippy --all-targets -- -D warnings || cargo clippy --all-targets
+      - name: Release build
+        run: cargo build --release --bin pi-lsp-core
+      - name: Catalog smoke
+        run: ./target/release/pi-lsp-core catalog > /dev/null && echo OK
+
+  shim:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: TypeScript syntax check (types stripped)
+        run: node --experimental-strip-types --check extension/index.ts

@@ -1,0 +1,4 @@
+/target
+extension/bin/*
+!extension/bin/pi-lsp-core
+.DS_Store
