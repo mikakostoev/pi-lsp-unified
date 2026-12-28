@@ -4,12 +4,16 @@ use std::fmt;
 pub struct LspError {
     pub code: &'static str,
     pub message: String,
+    /// Numeric JSON-RPC error code from the server, when available.
+    pub rpc_code: Option<i64>,
 }
 
 impl LspError {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self { code, message: message.into(), rpc_code: None }
     }
+    pub fn with_rpc_code(mut self, rpc_code: i64) -> Self { self.rpc_code = Some(rpc_code); self }
+
     pub fn timeout(m: impl Into<String>) -> Self { Self::new("TIMEOUT", m) }
     pub fn crashed(m: impl Into<String>) -> Self { Self::new("CRASHED", m) }
     pub fn not_installed(m: impl Into<String>) -> Self { Self::new("NOT_INSTALLED", m) }

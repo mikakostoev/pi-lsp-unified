@@ -4,6 +4,7 @@ pub mod client;
 pub mod config;
 pub mod daemon;
 pub mod diagnostics;
+pub mod edits;
 pub mod error;
 pub mod framing;
 pub mod installer;

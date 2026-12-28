@@ -85,6 +85,13 @@ The shim resolves the daemon in this order:
 | `lsp_implementation` | Implementations of the interface/trait at a position |
 | `code_search` | Intent-routed search: semantic lookups (definition / usages / implementations) go to LSP, literal text to bounded text search. `mode` is explicit (`definition`/`references`/`implementations`/`text`); `auto` routes by intent. Name resolution uses `workspace/symbol`; ambiguous names return candidates instead of a guess. An empty LSP answer is returned as empty (no silent grep fallback); only an *unavailable* server falls back to labeled text matches |
 | `lsp_more` | Next page of a paginated result (`resultId`) |
+| `lsp_rename` | Rename the symbol at a position everywhere; `apply=false` previews the WorkspaceEdit, `apply=true` writes it |
+| `lsp_code_action` | List quick-fixes/refactors at a position, or run one by index/title (applies its edit and/or executes its command) |
+| `lsp_rename_file` | Move a file/folder and let servers rewrite imports via `workspace/willRenameFiles` (atomic, rollback on failure) |
+| `lsp_capabilities` | Capabilities + serverInfo of a live server |
+| `lsp_request` | Escape hatch: one raw LSP method (formatting, call hierarchy, type definition…) |
+
+Server-initiated `workspace/applyEdit` requests are applied to disk (validated, size-capped, regular files only) and affected documents are re-synced.
 
 All positions are **1-based** `line`/`column` (UTF-16 code units, LSP-style).
 
@@ -129,7 +136,13 @@ Status line shows `LSP: N running · M/8 installed`.
 | JSON | vscode-json-language-server | npm `vscode-langservers-extracted` |
 | YAML | yaml-language-server | npm `yaml-language-server` |
 
-Custom servers can be added via config — no code changes needed.
+The built-in catalog ships **54 server definitions** (Zig, Haskell, Elixir, Erlang, Dart, Terraform, Svelte, Vue, Astro, Nix, Odin, Lua, PHP, C#, Kotlin, Scala, GraphQL, Prisma, HTML/CSS, shell, Markdown, LaTeX, Swift, Ruby, Helm, Docker, …). Overlapping alternates (deno, typescript-language-server, the TypeScript 7 native server, basedpyright, …) and linters (eslint, ruff, rubocop) ship **disabled by default** — enable them and disable the primary you replace, e.g.:
+
+```json
+{ "servers": { "vtsls": { "enabled": false }, "denols": { "enabled": true } } }
+```
+
+Most catalog defaults are `system` installs (binary expected on PATH — the managed installer only downloads for the npm/go/GitHub-backed entries). Trusted project roots may also resolve servers from `node_modules/.bin`, `.venv/bin`, or `bin/` before PATH. Custom servers can be added via config — no code changes needed.
 
 ## Configuration
 
@@ -145,7 +158,8 @@ Global: `~/.pi/agent/lsp.json` · Project: `<root>/.pi/lsp.json` (requires trust
     "waitMs": 1500,
     "debounceMs": 300,
     "showClean": false,
-    "maxItems": 20
+    "maxItems": 20,
+    "workspaceCheck": true
   },
   "pagination": {
     "pageSize": 25,
@@ -159,7 +173,9 @@ Global: `~/.pi/agent/lsp.json` · Project: `<root>/.pi/lsp.json` (requires trust
 }
 ```
 
-Per-server fields: `bin`, `args`, `extensions`, `rootMarkers`, `env`, `cwd`, `settings`, `initializationOptions`, `enabled`, `lazy`, `include`/`exclude` globs, `startupTimeoutMs`, `diagnosticsWaitMs`, `maxFileSizeBytes`, `languageIdByExtension`. Template placeholders `{root}`, `{workspace}`, `{file}`, `{dir}`, `{relFile}`, `{installBin}`, `{installDir}` are supported in `bin`/`args`/`cwd`. Dangerous env keys (`PATH`, `LD_*`, `JAVA_TOOL_OPTIONS`, …) are filtered.
+`diagnostics.workspaceCheck` additionally runs the real toolchain checker (`cargo check`, `tsc --noEmit`, `go vet`, pyright) when a file has diagnostics, and appends a capped workspace error list. Pull diagnostics (`textDocument/diagnostic`) are merged when the server supports them, and a polling watcher re-syncs files changed on disk behind the agent's back.
+
+Per-server fields: `bin`, `args`, `extensions`, `rootMarkers`, `env`, `cwd`, `settings`, `initializationOptions`, `enabled`, `lazy`, `include`/`exclude` globs, `startupTimeoutMs`, `diagnosticsWaitMs`, `maxFileSizeBytes`, `languageIdByExtension`. Template placeholders `{root}`, `{workspace}`, `{file}`, `{dir}`, `{relFile}`, `{installBin}`, `{installDir}`, `{pid}` are supported in `bin`/`args`/`cwd`. `isLinter: true` marks a linter server (routed after primaries); `disabled: true` is accepted as an alias for `enabled: false`. Dangerous env keys (`PATH`, `LD_*`, `JAVA_TOOL_OPTIONS`, …) are filtered.
 
 ### Legacy config migration
 
@@ -195,6 +211,10 @@ pi-lsp-core uninstall <id>
 pi-lsp-core check <file>        # diagnostics for one file
 ```
 
+### Shared daemon across sessions
+
+Sessions opened in the same directory share ONE daemon (and therefore one language server process per language) over a Unix socket (`$TMPDIR/pi-lsp-<hash>.sock`, mode 0600). The daemon lingers 5 minutes after the last session disconnects, then stops its servers. If sockets are unavailable, each session falls back to a private stdio daemon. (`PI_LSP_LINGER_MS` overrides the linger; a `shutdown` request over the socket stops everything immediately.)
+
 ## Security & reliability notes
 
 - Servers and installers get an **env allowlist** only — model-provider API keys never reach third-party server processes.
@@ -212,7 +232,7 @@ cargo build --release --bin pi-lsp-core
 
 Integration tests run against a purpose-built mock LSP server (`tests/support/mock_lsp.rs`, independent framing implementation) and cover: lazy start, process reuse, all tools, pagination, crash-after-init, oversize frames, stdin-ignoring servers, and env-secret isolation. No real language servers are required for the test suite.
 
-Rust module map: `daemon` (NDJSON dispatch), `manager` (processes), `client` (one LSP process), `framing`, `catalog`, `config`, `trust`, `diagnostics`, `cache` (pagination), `installer`, `paths` (detection/root/URI/glob), `error`.
+Rust module map: `daemon` (NDJSON dispatch), `manager` (processes), `client` (one LSP process), `framing`, `catalog`, `config`, `trust`, `diagnostics`, `cache` (pagination), `installer`, `paths` (detection/root/URI/glob), `edits` (WorkspaceEdit planning/application), `search` (gitignore-aware text search), `error`.
 
 ## Known limitations
 

@@ -57,6 +57,17 @@ impl Readiness {
         self.ra_ready = health == "ok" && quiescent;
     }
 
+    /// Indexation is in flight: progress started but not finished (or
+    /// rust-analyzer reported not quiescent). Servers that never signal
+    /// progress are neither loading nor ready — callers must not wait.
+    fn loading(&self) -> bool {
+        if self.ra_seen {
+            !self.ra_ready
+        } else {
+            self.progress_seen && !self.progress_ready
+        }
+    }
+
     fn ready(&self) -> bool {
         (self.ra_seen && self.ra_ready) || (!self.ra_seen && self.progress_seen && self.progress_ready)
     }
@@ -86,6 +97,11 @@ pub struct ClientInner {
     child: Mutex<Option<Child>>,
     pub pid: u32,
     readiness: std::sync::Mutex<Readiness>,
+    /// Applies server-initiated workspace/applyEdit requests (set by the
+    /// manager right after spawn). Returns whether the edit was applied.
+    apply_edit_handler: std::sync::Mutex<Option<std::sync::Arc<dyn Fn(Value) -> bool + Send + Sync>>>,
+    client_caps: std::sync::Mutex<Value>,
+    server_info: std::sync::Mutex<Option<Value>>,
 }
 
 pub struct LspClient {
@@ -107,6 +123,23 @@ impl LspClient {
     /// False also means "never signalled" — callers bound retries by time.
     pub fn index_ready(&self) -> bool {
         self.is_alive() && self.inner.readiness.lock().unwrap().ready()
+    }
+
+    /// True only while the server has signalled in-progress indexation.
+    pub fn index_loading(&self) -> bool {
+        self.is_alive() && self.inner.readiness.lock().unwrap().loading()
+    }
+
+    pub async fn open_documents(&self) -> Vec<String> {
+        self.inner.docs.lock().await.keys().cloned().collect()
+    }
+
+    pub fn client_capabilities(&self) -> Value {
+        self.inner.client_caps.lock().unwrap().clone()
+    }
+
+    pub fn server_info(&self) -> Option<Value> {
+        self.inner.server_info.lock().unwrap().clone()
     }
 
     fn note_progress(&self, token: &str, kind: &str) {
@@ -433,6 +466,9 @@ pub async fn spawn_client(spec: SpawnSpec, diagnostics: Arc<DiagnosticsStore>) -
         child: Mutex::new(Some(child)),
         pid,
         readiness: std::sync::Mutex::new(Readiness::default()),
+        apply_edit_handler: std::sync::Mutex::new(None),
+        client_caps: std::sync::Mutex::new(Value::Null),
+        server_info: std::sync::Mutex::new(None),
     });
     let client = Arc::new(LspClient {
         caps_cell: std::sync::Mutex::new(None),
@@ -496,20 +532,37 @@ pub async fn spawn_client(spec: SpawnSpec, diagnostics: Arc<DiagnosticsStore>) -
         "workspaceFolders": [{"uri": root_uri, "name": root_name}],
         "capabilities": {
             "textDocument": {
-                "synchronization": {"didSave": true, "dynamicRegistration": false},
+                "synchronization": {"dynamicRegistration": true, "didSave": true, "willSave": true, "willSaveWaitUntil": true},
                 "publishDiagnostics": {"relatedInformation": true, "versionSupport": true},
-                "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
-                "definition": {"linkSupport": true},
+                "documentSymbol": {"hierarchicalDocumentSymbolSupport": true, "dynamicRegistration": true},
+                "definition": {"linkSupport": true, "dynamicRegistration": true},
+                "implementation": {"linkSupport": true, "dynamicRegistration": true},
+                "rename": {"dynamicRegistration": true, "prepareSupport": true},
+                "codeAction": {"dynamicRegistration": true, "isPreferredSupport": ["quickfix", "refactor", "source.organizeImports"], "dataSupport": true, "resolveSupport": {"properties": ["edit", "command", "title"]}},
                 "hover": {"contentFormat": ["markdown", "plaintext"]},
-                "references": {"dynamicRegistration": false}
+                "references": {"dynamicRegistration": true},
+                "general": {"positionEncodings": ["utf-16"]}
             },
-            "workspace": {"configuration": true, "workspaceFolders": true, "symbol": {"dynamicRegistration": false}},
+            "workspace": {
+                "configuration": true,
+                "workspaceFolders": true,
+                "applyEdit": true,
+                "workspaceEdit": {"documentChanges": true, "resourceOperations": ["create", "rename", "delete"], "failureHandling": "transactional"},
+                "didChangeConfiguration": {"dynamicRegistration": true},
+                "didChangeWatchedFiles": {"dynamicRegistration": true},
+                "symbol": {"dynamicRegistration": true, "symbolKind": {"valueSet": [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26]}},
+                "fileOperations": {"dynamicRegistration": true, "didCreate": true, "didRename": true, "didDelete": true, "willCreate": true, "willRename": true, "willDelete": true},
+                "codeLens": {"refreshSupport": false}
+            },
             "window": {"workDoneProgress": true}
         },
         "trace": "off"
     });
     if let Some(opts) = &spec.initialization_options {
         init_params["initializationOptions"] = opts.clone();
+    }
+    if let Ok(mut g) = client.inner.client_caps.lock() {
+        *g = init_params.get("capabilities").cloned().unwrap_or(Value::Null);
     }
     let init_result = match client.request("initialize", init_params, spec.startup_timeout_ms).await {
         Ok(r) => r,
@@ -523,7 +576,14 @@ pub async fn spawn_client(spec: SpawnSpec, diagnostics: Arc<DiagnosticsStore>) -
         return Err(LspError::protocol(format!("'{}' returned a non-object initialize result", spec.server_id)));
     }
     client.set_capabilities(init_result.get("capabilities").cloned().unwrap_or(json!({})));
+    if let Ok(mut g) = client.inner.server_info.lock() {
+        *g = init_result.get("serverInfo").cloned();
+    }
     let _ = client.notify("initialized", json!({})).await;
+    if client.caps().get("fileOperationProvider").is_some() {
+        let reg = json!({"registrations": [{"id": "pi-lsp-unified-will-rename", "method": "workspace/willRenameFiles", "registerOptions": {"filters": [{"scheme": "file"}]}}]});
+        let _ = client.request("client/registerCapability", reg, 2000).await;
+    }
     if let Some(settings) = &spec.settings {
         let _ = client.notify("workspace/didChangeConfiguration", json!({"settings": settings})).await;
     }
@@ -539,6 +599,12 @@ fn tail_str(s: &Arc<std::sync::Mutex<String>>) -> String {
 
 // capabilities need interior mutability: LspClient is shared across tasks.
 impl LspClient {
+    pub fn set_apply_edit_handler(&self, h: std::sync::Arc<dyn Fn(Value) -> bool + Send + Sync>) {
+        if let Ok(mut g) = self.inner.apply_edit_handler.lock() {
+            *g = Some(h);
+        }
+    }
+
     fn set_capabilities(&self, caps: Value) {
         // capabilities field is set through a separate cell below.
         self.caps_cell.lock().unwrap().replace(caps);
@@ -604,7 +670,7 @@ async fn handle_message(client: &Arc<LspClient>, msg: Value) {
                         if ec == -32800 {
                             Err(LspError::timeout(format!("request cancelled: {em}")))
                         } else {
-                            Err(LspError::new("SERVER_ERROR", format!("{em} (code {ec})")))
+                            Err(LspError::new("SERVER_ERROR", format!("{em} (code {ec})")).with_rpc_code(ec))
                         }
                     } else if msg.get("result").is_some() {
                         Ok(msg.get("result").cloned().unwrap_or(Value::Null))
@@ -650,7 +716,12 @@ fn server_request_result(client: &LspClient, method: &str, msg: &Value) -> Optio
             Some(Value::Null)
         }
         "client/registerCapability" | "client/unregisterCapability" => Some(Value::Null),
-        "workspace/applyEdit" => Some(json!({"applied": false})),
+        "workspace/applyEdit" => {
+            let edit = msg.get("params").and_then(|p| p.get("edit")).cloned().unwrap_or(Value::Null);
+            let handler = client.inner.apply_edit_handler.lock().ok().and_then(|g| g.clone());
+            let applied = handler.map(|h| h(edit)).unwrap_or(false);
+            Some(json!({"applied": applied}))
+        }
         _ => None,
     }
 }

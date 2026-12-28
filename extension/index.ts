@@ -15,7 +15,10 @@
  * Binary resolution: $PI_LSP_CORE > <ext>/bin/pi-lsp-core > PATH.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, statSync, accessSync, constants as fsConstants } from "node:fs";
+import { connect as netConnect, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
+import { existsSync, statSync, accessSync, realpathSync, unlinkSync, constants as fsConstants } from "node:fs";
 import { createInterface } from "node:readline";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,13 +51,25 @@ interface Pending {
 	res: (v: unknown) => void;
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	rej: (e: any) => void;
-	child: ChildProcess;
+	token: object;
 	timer: NodeJS.Timeout;
 	cleanup?: () => void;
 }
 
+function socketPathFor(cwd: string): string {
+	let canon = cwd;
+	try {
+		canon = realpathSync(cwd);
+	} catch {}
+	const h = createHash("sha256").update(canon).digest("hex").slice(0, 16);
+	return join(tmpdir(), `pi-lsp-${h}.sock`);
+}
+
 class DaemonClient {
 	private child: ChildProcess | undefined;
+	private socket: Socket | undefined;
+	private sharedChild: ChildProcess | undefined;
+	private socketPath: string | undefined;
 	private dead = true;
 	private shuttingDown = false;
 	private pending = new Map<number, Pending>();
@@ -65,6 +80,41 @@ class DaemonClient {
 	constructor(cwd: string) {
 		this.cwd = cwd;
 		this.dead = true;
+	}
+
+	private handleLine(line: string, token: object): void {
+		let msg: any;
+		try {
+			msg = JSON.parse(line);
+		} catch {
+			if (process.env.PI_LSP_LOG) process.stderr.write(`[pi-lsp] non-JSON line from daemon: ${line.slice(0, 200)}\n`);
+			return;
+		}
+		if (typeof msg.id === "number") {
+			const p = this.pending.get(msg.id);
+			if (!p || p.token !== token) return;
+			this.pending.delete(msg.id);
+			clearTimeout(p.timer);
+			p.cleanup?.();
+			if (msg.error) {
+				const err: any = new Error(msg.error.message || "daemon error");
+				err.code = msg.error.code;
+				p.rej(err);
+			} else {
+				p.res(msg.result);
+			}
+		}
+	}
+
+	private rejectPendingFor(token: object, err?: Error): void {
+		for (const [id, p] of [...this.pending.entries()]) {
+			if (p.token === token) {
+				this.pending.delete(id);
+				clearTimeout(p.timer);
+				p.cleanup?.();
+				p.rej(err ?? Object.assign(new Error("pi-lsp-core daemon exited"), { code: "CRASHED" }));
+			}
+		}
 	}
 
 	private isUsable(child: ChildProcess): boolean {
@@ -99,14 +149,7 @@ class DaemonClient {
 			if (err && (err as NodeJS.ErrnoException).code === "ENOENT") {
 				this.spawnFailure = { at: Date.now(), error: err };
 			}
-			for (const [id, p] of [...this.pending.entries()]) {
-				if (p.child === child) {
-					this.pending.delete(id);
-					clearTimeout(p.timer);
-					p.cleanup?.();
-					p.rej(err ?? Object.assign(new Error("pi-lsp-core daemon exited"), { code: "CRASHED" }));
-				}
-			}
+			this.rejectPendingFor(child, err);
 		};
 		child.on("exit", () => onExit());
 		child.on("error", (e: Error) => onExit(e));
@@ -114,36 +157,14 @@ class DaemonClient {
 		// a listener that becomes an uncaught exception in the host process.
 		child.stdin?.on("error", (e: Error) => onExit(e));
 		const rl = createInterface({ input: child.stdout! });
-		rl.on("line", (line: string) => {
-			let msg: any;
-			try {
-				msg = JSON.parse(line);
-			} catch {
-				if (process.env.PI_LSP_LOG) process.stderr.write(`[pi-lsp] non-JSON line from daemon: ${line.slice(0, 200)}\n`);
-				return;
-			}
-			if (typeof msg.id === "number") {
-				const p = this.pending.get(msg.id);
-				if (!p || p.child !== child) return;
-				this.pending.delete(msg.id);
-				clearTimeout(p.timer);
-				p.cleanup?.();
-				if (msg.error) {
-					const err: any = new Error(msg.error.message || "daemon error");
-					err.code = msg.error.code;
-					p.rej(err);
-				} else {
-					p.res(msg.result);
-				}
-			}
-		});
+		rl.on("line", (line: string) => this.handleLine(line, child));
 		child.stderr?.on("data", (d: Buffer) => {
 			if (process.env.PI_LSP_LOG) process.stderr.write(`[pi-lsp-core] ${d}`);
 		});
 		return child;
 	}
 
-	private callOn<T>(child: ChildProcess, method: string, params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<T> {
+	private callVia<T>(token: object, writeLine: (line: string) => void, method: string, params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<T> {
 		if (signal?.aborted) {
 			const e: any = new Error("operation aborted");
 			e.code = "ABORTED";
@@ -156,7 +177,7 @@ class DaemonClient {
 				reject(Object.assign(new Error(`${method} timed out after ${timeoutMs}ms`), { code: "TIMEOUT" }));
 			}, timeoutMs);
 			const entry: Pending = {
-				child,
+				token,
 				timer,
 				res: (v) => {
 					clearTimeout(timer);
@@ -180,7 +201,7 @@ class DaemonClient {
 			}
 			this.pending.set(id, entry);
 			try {
-				child.stdin!.write(`${JSON.stringify({ id, method, params })}\n`);
+				writeLine(`${JSON.stringify({ id, method, params })}\n`);
 			} catch (e) {
 				this.pending.delete(id);
 				clearTimeout(timer);
@@ -189,24 +210,190 @@ class DaemonClient {
 		});
 	}
 
-	call<T = DaemonResult>(method: string, params: unknown = {}, timeoutMs = 35_000, signal?: AbortSignal): Promise<T> {
-		let child: ChildProcess;
-		try {
-			child = this.ensure();
-		} catch (e) {
-			return Promise.reject(e);
+	async call<T = DaemonResult>(method: string, params: unknown = {}, timeoutMs = 35_000, signal?: AbortSignal): Promise<T> {
+		await this.ensureAsync();
+		if (this.socket) {
+			const sock = this.socket;
+			return this.callVia<T>(sock, (l) => { sock.write(l); }, method, params, timeoutMs, signal);
 		}
-		return this.callOn<T>(child, method, params, timeoutMs, signal);
+		const child = this.child!;
+		return this.callVia<T>(child, (l) => { child.stdin!.write(l); }, method, params, timeoutMs, signal);
+	}
+
+	private tryConnect(path: string, timeoutMs: number): Promise<Socket> {
+		return new Promise<Socket>((resolve, reject) => {
+			const sock = netConnect(path);
+			const timer = setTimeout(() => {
+				sock.destroy();
+				reject(new Error("socket connect timeout"));
+			}, timeoutMs);
+			sock.once("connect", () => {
+				clearTimeout(timer);
+				resolve(sock);
+			});
+			sock.once("error", (e: Error) => {
+				clearTimeout(timer);
+				sock.destroy();
+				reject(e);
+			});
+		});
+	}
+
+	private probePing(sock: Socket): Promise<void> {
+		return new Promise<void>((resolve, reject) => {
+			let buf = "";
+			const cleanup = () => {
+				clearTimeout(timer);
+				sock.off("data", onData);
+			};
+			const timer = setTimeout(() => {
+				cleanup();
+				reject(new Error("daemon ping timeout"));
+			}, 1500);
+			const onData = (chunk: Buffer | string) => {
+				buf += chunk.toString();
+				const nl = buf.indexOf("\n");
+				if (nl < 0) return;
+				cleanup();
+				try {
+					const msg = JSON.parse(buf.slice(0, nl));
+					if (msg && msg.id === 0 && msg.result) resolve();
+					else reject(new Error("bad daemon ping response"));
+				} catch (e) {
+					reject(e as Error);
+				}
+			};
+			sock.on("data", onData);
+			sock.write(`${JSON.stringify({ id: 0, method: "ping", params: {} })}\n`);
+		});
+	}
+
+	private attachSocket(sock: Socket, path: string): void {
+		this.socket = sock;
+		this.socketPath = path;
+		this.dead = false;
+		this.spawnFailure = undefined;
+		let buf = "";
+		sock.setEncoding("utf8");
+		sock.on("data", (chunk: string) => {
+			buf += chunk;
+			let idx: number;
+			while ((idx = buf.indexOf("\n")) >= 0) {
+				const line = buf.slice(0, idx);
+				buf = buf.slice(idx + 1);
+				if (line.trim()) this.handleLine(line, sock);
+			}
+		});
+		const gone = (err?: Error) => {
+			if (this.socket !== sock) return;
+			this.socket = undefined;
+			this.socketPath = undefined;
+			this.dead = true;
+			this.rejectPendingFor(sock, err);
+		};
+		sock.on("error", (e: Error) => gone(e));
+		sock.on("close", () => gone());
+	}
+
+	private spawnSharedDaemon(sockPath: string): Promise<boolean> {
+		return new Promise<boolean>((resolve) => {
+			let bin: string;
+			try {
+				bin = resolveDaemonBin();
+			} catch {
+				resolve(false);
+				return;
+			}
+			const child = spawn(bin, ["serve"], {
+				cwd: this.cwd,
+				// Not detached: unref() below is enough for the daemon to
+				// outlive this process, and setsid/detached spawns get
+				// SIGKILLed by some process supervisors.
+				stdio: ["ignore", "ignore", "pipe"],
+				env: { ...process.env, PI_LSP_SOCKET: sockPath, PI_LSP_LINGER_MS: "300000" },
+			});
+			this.sharedChild = child;
+			child.unref();
+			child.stderr?.on("data", (d: Buffer) => {
+				if (process.env.PI_LSP_LOG) process.stderr.write(`[pi-lsp-core] ${d}`);
+			});
+			child.on("error", (e: Error) => {
+				if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+					this.spawnFailure = { at: Date.now(), error: e };
+				}
+				resolve(false);
+			});
+			child.on("exit", () => {
+				if (this.sharedChild === child) this.sharedChild = undefined;
+			});
+			setTimeout(() => resolve(child.exitCode === null), 50);
+		});
+	}
+
+	/// Prefer the shared socket daemon for this cwd (one daemon — hence one
+	/// language server per (server, root) — across all Pi sessions). Falls
+	/// back to the private stdio daemon when sockets are unavailable.
+	private async ensureAsync(): Promise<void> {
+		if (this.shuttingDown) throw new Error("LSP daemon is shutting down");
+		if (this.socket && !this.socket.destroyed) return;
+		if (this.child && !this.dead && this.isUsable(this.child)) return;
+		if (this.spawnFailure && Date.now() - this.spawnFailure.at < 5_000) {
+			throw this.spawnFailure.error;
+		}
+		if (process.platform !== "win32") {
+			const sockPath = socketPathFor(this.cwd);
+			const existing = await this.tryConnect(sockPath, 700).catch(() => undefined);
+			if (existing) {
+				try {
+					await this.probePing(existing);
+					this.attachSocket(existing, sockPath);
+					return;
+				} catch {
+					existing.destroy();
+				}
+			}
+			try {
+				if (existsSync(sockPath)) unlinkSync(sockPath);
+			} catch {}
+			if (await this.spawnSharedDaemon(sockPath)) {
+				const deadline = Date.now() + 3_000;
+				while (Date.now() < deadline) {
+					const s = await this.tryConnect(sockPath, 400).catch(() => undefined);
+					if (s) {
+						try {
+							await this.probePing(s);
+							this.attachSocket(s, sockPath);
+							return;
+						} catch {
+							s.destroy();
+						}
+					}
+					await new Promise((r) => setTimeout(r, 100));
+				}
+			}
+		}
+		this.ensure();
 	}
 
 	async shutdown(): Promise<void> {
 		this.shuttingDown = true;
+		if (this.socket) {
+			// Shared daemon: just disconnect. It lingers for other sessions
+			// and stops its language servers after the linger window.
+			const sock = this.socket;
+			this.socket = undefined;
+			this.socketPath = undefined;
+			this.dead = true;
+			this.rejectPendingFor(sock);
+			try { sock.destroy(); } catch {}
+			return;
+		}
 		const child = this.child;
 		if (!child) return;
 		// Talk to the *existing* daemon directly — going through call() would
 		// respawn a fresh daemon just to shut it down again.
 		try {
-			await this.callOn(child, "shutdown", {}, 3_000);
+			await this.callVia(child, (l) => { child.stdin!.write(l); }, "shutdown", {}, 3_000);
 		} catch {
 			/* daemon may already be gone */
 		}
@@ -397,6 +584,7 @@ export default function (pi: ExtensionAPI) {
 		method: string,
 		extraSchema: Record<string, unknown> = {},
 		guideline?: string,
+		passThrough: string[] = [],
 	) {
 		pi.registerTool({
 			name,
@@ -415,6 +603,7 @@ export default function (pi: ExtensionAPI) {
 							line: params.line - 1,
 							character: params.column - 1,
 							...(params.includeDeclaration !== undefined ? { includeDeclaration: params.includeDeclaration } : {}),
+							...Object.fromEntries(passThrough.filter((k) => params[k] !== undefined).map((k) => [k, params[k]])),
 						},
 						35_000,
 						signal,
@@ -469,6 +658,104 @@ export default function (pi: ExtensionAPI) {
 		{},
 		"Use lsp_implementation at a known position for implementations; by name use code_search mode=implementations",
 	);
+
+	registerPositional(
+		"lsp_rename",
+		"LSP Rename",
+		"Rename the symbol AT a position across the workspace (server-computed WorkspaceEdit). Requires filePath+line+column (1-based) and newName. apply=false (default) only previews; apply=true writes the edits to disk.",
+		"rename",
+		{
+			newName: Type.String({ description: "The new name for the symbol" }),
+			apply: Type.Optional(Type.Boolean({ description: "Write edits to disk (default false = preview only)" })),
+		},
+		"Use lsp_rename at a known symbol position to rename it everywhere; preview first (apply=false), apply only when the preview matches intent",
+		["newName", "apply"],
+	);
+
+	registerPositional(
+		"lsp_code_action",
+		"LSP Code Action",
+		"List quick-fix/refactor code actions at a position, or run one by passing action (index or title substring) — running applies its edit and/or executes its server command. Requires filePath+line+column (1-based).",
+		"codeAction",
+		{
+			action: Type.Optional(Type.Union([Type.Integer({ minimum: 0 }), Type.String()], { description: "Index or title substring of the action to run; omit to just list actions" })),
+			only: Type.Optional(Type.Array(Type.String(), { description: "Filter by action kind prefixes, e.g. ['quickfix'] or ['source.organizeImports']" })),
+		},
+		"Use lsp_code_action to list fix/refactor options at an error or selection, then call again with action=<index or title> to apply one",
+		["action", "only"],
+	);
+
+	pi.registerTool({
+		name: "lsp_rename_file",
+		label: "LSP Rename File",
+		description: "Move/rename a file or folder (oldPath -> newPath) and let running servers rewrite imports/references via workspace/willRenameFiles. Applies resulting edits atomically (rollback on failure).",
+		promptSnippet: "Rename/move a file and update imports via LSP",
+		promptGuidelines: ["Use lsp_rename_file instead of plain mv for source files so imports are updated by the language server"],
+		parameters: Type.Object({
+			oldPath: Type.String({ description: "Current file/folder path" }),
+			newPath: Type.String({ description: "Destination path" }),
+		}),
+		async execute(_id: string, params: any, signal: AbortSignal | undefined, _u: unknown, ctx: ExtensionContext) {
+			const result = await withInstallRetry(
+				ctx,
+				() => requireDaemon().call("renameFile", { oldPath: params.oldPath, newPath: params.newPath }, 60_000, signal),
+				() => serverIdForFile(params.oldPath),
+				signal,
+			);
+			return toolResult(result);
+		},
+	});
+
+	pi.registerTool({
+		name: "lsp_capabilities",
+		label: "LSP Capabilities",
+		description: "Inspect a live language server's capabilities (and serverInfo) via filePath, or serverId+root for an already-running server (never starts one). Use to check whether rename/code actions/pull diagnostics are supported.",
+		promptSnippet: "Show a language server's capabilities",
+		promptGuidelines: ["Use lsp_capabilities to check feature support (rename, codeAction, diagnostics pull) before relying on it"],
+		parameters: Type.Object({
+			filePath: Type.Optional(Type.String({ description: "File whose server to inspect (may start it)" })),
+			serverId: Type.Optional(Type.String({ description: "Server id for an already-running server" })),
+			root: Type.Optional(Type.String({ description: "Workspace root when using serverId" })),
+		}),
+		async execute(_id: string, params: any, signal?: AbortSignal) {
+			return toolResult(await requireDaemon().call("capabilities", {
+				...(params.filePath ? { filePath: params.filePath } : {}),
+				...(params.serverId ? { serverId: params.serverId } : {}),
+				...(params.root ? { root: params.root } : {}),
+			}, 35_000, signal));
+		},
+	});
+
+	pi.registerTool({
+		name: "lsp_request",
+		label: "LSP Raw Request",
+		description: "Send one raw LSP method (e.g. textDocument/hover, textDocument/formatting, callHierarchy/prepare) to a server. Target via filePath (+line+column for positions) or serverId (+root optional). $/methods, initialize and shutdown are refused. Advanced escape hatch when no dedicated tool exists.",
+		promptSnippet: "Send a raw LSP request to a language server",
+		promptGuidelines: ["Use lsp_request only for LSP methods with no dedicated tool (formatting, call hierarchy, type definition); prefer lsp_hover/lsp_definition/code_search for common lookups"],
+		parameters: Type.Object({
+			method: Type.String({ description: "LSP method, e.g. textDocument/formatting" }),
+			params: Type.Optional(Type.Any({ description: "Raw LSP params object; textDocument and position are injected from filePath/line/column when absent" })),
+			filePath: Type.Optional(Type.String()),
+			line: Type.Optional(Type.Integer({ minimum: 1, description: "1-based line (with column)" })),
+			column: Type.Optional(Type.Integer({ minimum: 1, description: "1-based column (with line)" })),
+			serverId: Type.Optional(Type.String()),
+			root: Type.Optional(Type.String()),
+			timeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 120000 })),
+		}),
+		async execute(_id: string, params: any, signal?: AbortSignal) {
+			const req: Record<string, unknown> = {
+				method: params.method,
+				params: params.params ?? {},
+				...(params.filePath ? { filePath: params.filePath } : {}),
+				...(params.line !== undefined && params.column !== undefined ? { line: params.line - 1, character: params.column - 1 } : {}),
+				...(params.serverId ? { serverId: params.serverId } : {}),
+				...(params.root ? { root: params.root } : {}),
+				...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+			};
+			const callTimeout = Math.min((params.timeoutMs ?? 30_000) + 5_000, 130_000);
+			return toolResult(await requireDaemon().call("request", req, callTimeout, signal));
+		},
+	});
 
 	pi.registerTool({
 		name: "lsp_document_symbols",

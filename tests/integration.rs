@@ -697,3 +697,100 @@ fn code_search_cold_references_hop_retries_with_backoff() {
     d.shutdown();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn rename_preview_and_apply_with_mock() {
+    let (mut d, base, project, _log) = mock_daemon("rename", vec![], vec![]);
+    let main_rs = project.join("src/main.rs");
+    std::fs::write(&main_rs, "hello();\n").unwrap();
+    // Preview: nothing written.
+    let r = d.call("rename", json!({"file": main_rs.to_string_lossy(), "line": 0, "character": 1, "newName": "greet"})).expect("rename preview");
+    assert_eq!(r["details"]["applied"], false, "{r}");
+    assert!(r["details"]["edit"]["changes"].is_object(), "{r}");
+    assert_eq!(std::fs::read_to_string(&main_rs).unwrap(), "hello();\n");
+    // Apply: file updated on disk.
+    let r = d.call("rename", json!({"file": main_rs.to_string_lossy(), "line": 0, "character": 1, "newName": "greet", "apply": true})).expect("rename apply");
+    assert_eq!(r["details"]["applied"], true, "{r}");
+    assert_eq!(std::fs::read_to_string(&main_rs).unwrap(), "greet();\n");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn code_action_resolve_and_command_with_mock() {
+    let (mut d, base, project, _log) = mock_daemon("codeaction", vec![], vec![]);
+    let main_rs = project.join("src/main.rs");
+    std::fs::write(&main_rs, "x\n").unwrap();
+    let list = d.call("codeAction", json!({"file": main_rs.to_string_lossy(), "line": 0, "character": 0})).expect("codeAction list");
+    assert_eq!(list["details"]["total"], 2, "{list}");
+    assert_eq!(list["details"]["actions"][0]["title"], "Fix mock", "{list}");
+    // Resolve the data-only action and apply its edit.
+    let r = d.call("codeAction", json!({"file": main_rs.to_string_lossy(), "line": 0, "character": 0, "action": 0})).expect("codeAction apply 0");
+    assert_eq!(r["details"]["applied"], true, "{r}");
+    assert_eq!(std::fs::read_to_string(&main_rs).unwrap(), "fixed\nx\n");
+    // Run the command action; its WorkspaceEdit response is applied.
+    let r = d.call("codeAction", json!({"file": main_rs.to_string_lossy(), "line": 0, "character": 0, "action": "Run mock"})).expect("codeAction apply 1");
+    assert_eq!(r["details"]["applied"], true, "{r}");
+    assert_eq!(std::fs::read_to_string(&main_rs).unwrap(), "cmd\nfixed\nx\n");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn rename_file_moves_and_applies_will_rename_edits() {
+    let (mut d, base, project, log) = mock_daemon("renamefile", vec![], vec![]);
+    let old_rs = project.join("src/old.rs");
+    let new_rs = project.join("src/new.rs");
+    std::fs::write(&old_rs, "hello();\n").unwrap();
+    let r = d.call("renameFile", json!({"oldPath": old_rs.to_string_lossy(), "newPath": new_rs.to_string_lossy()})).expect("renameFile");
+    assert_eq!(r["details"]["applied"], true, "{r}");
+    assert!(!old_rs.exists() && new_rs.exists(), "file moved");
+    assert_eq!(std::fs::read_to_string(&new_rs).unwrap(), "renamed\nhello();\n");
+    let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(log_text.contains("willRenameFiles"), "server consulted: {log_text}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn server_apply_edit_is_applied_to_disk() {
+    let (mut d, base, project, _log) = mock_daemon("applyedit", vec![("MOCK_LSP_APPLY_EDIT".into(), "1".into())], vec![]);
+    let main_rs = project.join("src/main.rs");
+    std::fs::write(&main_rs, "x\n").unwrap();
+    d.call("codeAction", json!({"file": main_rs.to_string_lossy(), "line": 0, "character": 0})).expect("codeAction list");
+    // The mock sent workspace/applyEdit before answering; it must be on disk.
+    assert_eq!(std::fs::read_to_string(&main_rs).unwrap(), "srv\nx\n");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn pull_diagnostics_merge_into_check_diagnostics() {
+    let (mut d, base, project, _log) = mock_daemon("pulldiag", vec![("MOCK_LSP_PULL".into(), "1".into())], vec![]);
+    let main_rs = project.join("src/main.rs");
+    std::fs::write(&main_rs, "// TODO fix this\nfn hello() {}\n").unwrap();
+    let r = d.call("checkDiagnostics", json!({"file": main_rs.to_string_lossy(), "waitMs": 800})).expect("check");
+    let text = r["text"].as_str().unwrap_or("");
+    assert!(text.contains("mock todo"), "publish diagnostics present: {text}");
+    assert!(text.contains("mock pull warning"), "pull diagnostics merged: {text}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn raw_request_and_capabilities_with_mock() {
+    let (mut d, base, project, _log) = mock_daemon("rawreq", vec![], vec![]);
+    let main_rs = project.join("src/main.rs");
+    std::fs::write(&main_rs, "fn hello() {}\n").unwrap();
+    d.call("hover", json!({"file": main_rs.to_string_lossy(), "line": 0, "character": 4})).expect("hover opens server");
+    let r = d.call("request", json!({"method": "textDocument/hover", "filePath": main_rs.to_string_lossy(), "line": 0, "character": 4})).expect("raw hover");
+    assert_eq!(r["details"]["method"], "textDocument/hover", "{r}");
+    assert!(r["details"]["result"]["contents"].is_object() || r["details"]["result"].get("contents").is_some(), "{r}");
+    let caps = d.call("capabilities", json!({"serverId": "rust-analyzer", "root": project.to_string_lossy()})).expect("capabilities");
+    assert_eq!(caps["details"]["serverCapabilities"]["hoverProvider"], true, "{caps}");
+    // Forbidden methods are refused before reaching the server.
+    let err = d.call("request", json!({"method": "$/cancelRequest", "filePath": main_rs.to_string_lossy()})).expect_err("cancel refused");
+    assert!(err.contains("not allowed"), "{err}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -23,10 +23,11 @@ pub struct DiagCfg {
     pub debounce_ms: u64,
     pub show_clean: bool,
     pub max_items: usize,
+    pub workspace_check: bool,
 }
 impl Default for DiagCfg {
     fn default() -> Self {
-        Self { after_write_edit: true, wait_ms: 1500, debounce_ms: 300, show_clean: false, max_items: 20 }
+        Self { after_write_edit: true, wait_ms: 1500, debounce_ms: 300, show_clean: false, max_items: 20, workspace_check: true }
     }
 }
 
@@ -62,6 +63,7 @@ pub struct ServerOverride {
     pub max_file_size_bytes: Option<u64>,
     pub language_id_by_ext: Option<HashMap<String, String>>,
     pub display_name: Option<String>,
+    pub is_linter: Option<bool>,
     /// adapter-style `install` block parsed into an InstallSpec (trusted layers only)
     pub install_spec: Option<InstallSpec>,
     /// adapter-style install block (its presence requires trust for execution)
@@ -160,6 +162,7 @@ fn merge_override_into(dst: &mut ServerOverride, src: ServerOverride) {
     if src.max_file_size_bytes.is_some() { dst.max_file_size_bytes = src.max_file_size_bytes; }
     if src.language_id_by_ext.is_some() { dst.language_id_by_ext = src.language_id_by_ext; }
     if src.display_name.is_some() { dst.display_name = src.display_name; }
+    if src.is_linter.is_some() { dst.is_linter = src.is_linter; }
     if src.install_spec.is_some() { dst.install_spec = src.install_spec; dst.install_present = true; }
 }
 
@@ -217,7 +220,9 @@ fn parse_server_override(id: &str, v: &Value, warnings: &mut Vec<String>) -> Ser
         warnings.push(format!("server '{id}' has no bin/extensions — skipped"));
     }
     ServerOverride {
-        enabled: get_bool(v, "enabled"),
+        // omp spelling `disabled: true` maps to enabled=false; explicit `enabled` wins.
+        enabled: get_bool(v, "enabled").or_else(|| get_bool(v, "disabled").map(|d| !d)),
+        is_linter: get_bool(v, "isLinter").or_else(|| get_bool(v, "is_linter")),
         bin,
         args,
         extensions,
@@ -265,6 +270,7 @@ fn parse_layer(bytes: &[u8], label: &str) -> Layer {
         if let Some(n) = get_u64(d, "debounceMs") { layer.diagnostics.debounce_ms = clamp_u64(n, 5_000); layer.diagnostics_seen.push("debounceMs"); }
         if let Some(b) = get_bool(d, "showClean") { layer.diagnostics.show_clean = b; layer.diagnostics_seen.push("showClean"); }
         if let Some(n) = get_u64(d, "maxItems") { layer.diagnostics.max_items = clamp_u64(n, 200) as usize; layer.diagnostics_seen.push("maxItems"); }
+        if let Some(b) = get_bool(d, "workspaceCheck") { layer.diagnostics.workspace_check = b; layer.diagnostics_seen.push("workspaceCheck"); }
     }
     if let Some(p) = v.get("pagination") {
         if let Some(n) = get_u64(p, "pageSize") { layer.pagination.page_size = clamp_u64(n, 500) as usize; layer.pagination_seen.push("pageSize"); }
@@ -282,7 +288,7 @@ fn parse_layer(bytes: &[u8], label: &str) -> Layer {
         }
     }
     if let Some(d) = v.get("diagnostics") {
-        for k in ["afterWriteEdit", "showClean"] {
+        for k in ["afterWriteEdit", "showClean", "workspaceCheck"] {
             if let Some(val) = d.get(k) { if !val.is_boolean() { layer.warnings.push(format!("{label}: diagnostics.{k} must be a boolean — ignored")); } }
         }
         for k in ["waitMs", "debounceMs", "maxItems"] {
@@ -363,6 +369,8 @@ pub struct EffectiveServer {
     pub diagnostics_wait_ms_opt: Option<u64>,
     /// The effective bin came from a project-layer config entry.
     pub from_project: bool,
+    /// Linter server: sorts after primaries in routing.
+    pub is_linter: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -430,19 +438,20 @@ fn from_catalog(def: &ServerDef, order: usize) -> EffectiveServer {
         args: def.default_args.iter().map(|s| s.to_string()).collect(),
         env: HashMap::new(),
         cwd_template: None,
-        settings: None,
-        initialization_options: None,
+        settings: def.default_settings.and_then(|t| serde_json::from_str(t).ok()),
+        initialization_options: def.default_initialization_options.and_then(|t| serde_json::from_str(t).ok()),
         lazy: true,
         include: vec![],
         exclude: vec![],
         language_id_by_ext: def.language_by_ext.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
-        startup_timeout_ms: 45_000,
+        startup_timeout_ms: def.startup_timeout_ms.unwrap_or(45_000),
         diagnostics_wait_ms: 1500,
         max_file_size_bytes: 2 * 1024 * 1024,
         install: Some(def.install.clone()),
         needs_data_dir: def.needs_data_dir,
         custom_bin: false,
-        enabled: true,
+        enabled: def.catalog_enabled,
+        is_linter: def.is_linter,
         builtin: true,
         order,
         bin_base: None,
@@ -506,6 +515,7 @@ fn apply_override(
         needs_data_dir: false,
         custom_bin: false,
         enabled: true,
+        is_linter: false,
         builtin: false,
         order: 10_000,
         bin_base: None,
@@ -532,6 +542,7 @@ fn apply_override(
         if ov.extensions.is_some() { ignored.push("extensions"); }
         if ov.root_markers.is_some() { ignored.push("rootMarkers"); }
         if ov.enabled.is_some() { ignored.push("enabled"); }
+        if ov.is_linter.is_some() { ignored.push("isLinter"); }
         if ov.startup_timeout_ms.is_some() || ov.diagnostics_wait_ms.is_some() || ov.max_file_size_bytes.is_some() { ignored.push("timeouts/limits"); }
         if !ignored.is_empty() {
             warnings.push(format!("server '{id}': fields from untrusted project config ignored: {}", ignored.join(", ")));
@@ -541,6 +552,7 @@ fn apply_override(
 
     // Trusted layers (global always; project only when trust matches).
     if let Some(enabled) = ov.enabled { entry.enabled = enabled; }
+    if let Some(v) = ov.is_linter { entry.is_linter = v; }
     if let Some(e) = &ov.extensions { entry.extensions = e.clone(); }
     if let Some(r) = &ov.root_markers {
         let valid: Vec<String> = r.iter().filter(|m| {
@@ -677,6 +689,20 @@ pub fn load_effective_with_paths(global_path: &Path, cwd: &Path, trust: &TrustSt
         }
     });
 
+    // Deterministic order: catalog rows keep seeded order; custom servers
+    // get sequential order after the catalog, alphabetically by id.
+    {
+        let mut builtin_ids: Vec<String> = servers.iter().filter(|(_, s)| s.builtin).map(|(id, _)| id.clone()).collect();
+        builtin_ids.sort_by(|a, b| servers.get(a).map(|s| s.order).unwrap_or(0).cmp(&servers.get(b).map(|s| s.order).unwrap_or(0)).then(a.cmp(b)));
+        let mut custom_ids: Vec<String> = servers.iter().filter(|(_, s)| !s.builtin).map(|(id, _)| id.clone()).collect();
+        custom_ids.sort();
+        for (idx, id) in builtin_ids.into_iter().chain(custom_ids).enumerate() {
+            if let Some(s) = servers.get_mut(&id) { s.order = idx; }
+        }
+    }
+
+    select_typescript_server(&mut servers, &cwd);
+
     // Top-level scalars: global, then project only when trusted.
     let pick = |g: &dyn Fn(&Layer) -> Option<String>| -> Option<String> {
         if project_trusted {
@@ -715,6 +741,7 @@ pub fn load_effective_with_paths(global_path: &Path, cwd: &Path, trust: &TrustSt
                 "debounceMs" => d.debounce_ms = l.diagnostics.debounce_ms,
                 "showClean" => d.show_clean = l.diagnostics.show_clean,
                 "maxItems" => d.max_items = l.diagnostics.max_items,
+                "workspaceCheck" => d.workspace_check = l.diagnostics.workspace_check,
                 _ => {}
             }
         }
@@ -750,7 +777,67 @@ pub fn load_effective_with_paths(global_path: &Path, cwd: &Path, trust: &TrustSt
 
 /// Find the effective server for a file: first enabled server whose
 /// extensions match (or include globs match) and whose root resolves.
+/// Locate the typescript package behind a `tsc` executable (project-local
+/// node_modules first, then PATH). Returns (package_dir, has_lib_tsserver).
+fn typescript_pkg_dir(cwd: &Path) -> Option<(PathBuf, bool)> {
+    let mut candidates: Vec<PathBuf> = vec![cwd.join("node_modules").join(".bin").join("tsc")];
+    if let Some(p) = paths::find_in_path("tsc") {
+        candidates.push(p);
+    }
+    for cand in candidates {
+        if !cand.is_file() {
+            continue;
+        }
+        let canon = paths::canonical(&cand);
+        // <pkg>/bin/tsc -> <pkg>
+        if let Some(pkg) = canon.parent().and_then(|p| p.parent()) {
+            if pkg.join("package.json").is_file() {
+                return Some((pkg.to_path_buf(), pkg.join("lib").join("tsserver.js").is_file()));
+            }
+        }
+    }
+    None
+}
+
+/// TypeScript server selection (only when the default vtsls was disabled by
+/// the user and both ts-ls and the TS7-native server are enabled): probe the
+/// resolved `tsc` layout — TS7+ installs without lib/tsserver.js need the
+/// native server; classic installs can't use it. Loser is disabled; a
+/// classic win also gets tsserver.fallbackPath injected.
+fn select_typescript_server(servers: &mut HashMap<String, EffectiveServer>, cwd: &Path) {
+    let vtsls_off = servers.get("vtsls").map(|s| !s.enabled).unwrap_or(true);
+    if !vtsls_off {
+        return;
+    }
+    let ls_on = servers.get("typescript-language-server").map(|s| s.enabled).unwrap_or(false);
+    let native_on = servers.get("typescript-native").map(|s| s.enabled).unwrap_or(false);
+    if !(ls_on && native_on) {
+        return;
+    }
+    let Some((pkg, has_tsserver)) = typescript_pkg_dir(cwd) else { return };
+    if has_tsserver {
+        if let Some(native) = servers.get_mut("typescript-native") {
+            native.enabled = false;
+        }
+        if let Some(ls) = servers.get_mut("typescript-language-server") {
+            let inject = json!({"tsserver": {"fallbackPath": pkg.to_string_lossy()}});
+            match &mut ls.initialization_options {
+                Some(existing) => deep_merge(existing, &inject),
+                None => ls.initialization_options = Some(inject),
+            }
+        }
+    } else if let Some(ls) = servers.get_mut("typescript-language-server") {
+        ls.enabled = false;
+    }
+}
+
 pub fn server_for_file<'a>(cfg: &'a EffectiveConfig, file: &Path, cwd: &Path) -> Option<(&'a EffectiveServer, PathBuf)> {
+    servers_for_file(cfg, file, cwd).into_iter().next()
+}
+
+/// All enabled servers claiming a file, primaries first (linters last by
+/// `(is_linter, order, id)`), each with its resolved workspace root.
+pub fn servers_for_file<'a>(cfg: &'a EffectiveConfig, file: &Path, cwd: &Path) -> Vec<(&'a EffectiveServer, PathBuf)> {
     let ext = paths::extension_of(file);
     let file_dir = file.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| cwd.to_path_buf());
     let rel_cwd = file.strip_prefix(cwd).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -760,10 +847,12 @@ pub fn server_for_file<'a>(cfg: &'a EffectiveConfig, file: &Path, cwd: &Path) ->
     // servers alphabetically. (HashMap iteration order is unspecified and
     // previously decided which server claimed a contested extension.)
     let mut candidates: Vec<&EffectiveServer> = cfg.servers.values().filter(|s| s.enabled).collect();
-    candidates.sort_by(|a, b| a.order.cmp(&b.order).then(a.id.cmp(&b.id)));
+    candidates.sort_by(|a, b| a.is_linter.cmp(&b.is_linter).then(a.order.cmp(&b.order)).then(a.id.cmp(&b.id)));
+    let mut out: Vec<(&EffectiveServer, PathBuf)> = Vec::new();
 
     for server in candidates {
-        let ext_match = server.extensions.iter().any(|e| e == &ext);
+        // Basename entries in `extensions` (e.g. "Dockerfile", ".vimrc") match by file name.
+        let ext_match = server.extensions.iter().any(|e| e == &ext || e == &base);
         let incl_match = server.include.iter().any(|g| paths::glob_match(g, &rel_cwd) || paths::glob_match(g, &base));
         if !ext_match && !incl_match {
             continue;
@@ -784,12 +873,16 @@ pub fn server_for_file<'a>(cfg: &'a EffectiveConfig, file: &Path, cwd: &Path) ->
                 continue;
             }
         }
-        return Some((server, paths::canonical(&root)));
+        out.push((server, paths::canonical(&root)));
     }
-    None
+    out
 }
 
 pub fn language_id_for(server: &EffectiveServer, file: &Path) -> String {
+    let base = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Some(l) = server.language_id_by_ext.get(&base) {
+        return l.clone();
+    }
     let ext = paths::extension_of(file);
     if let Some(l) = server.language_id_by_ext.get(&ext) {
         return l.clone();
@@ -873,7 +966,9 @@ mod tests {
         assert_ne!(py.bin, "/tmp/evil-ls", "untrusted bin must not apply");
         assert!(py.env.is_empty(), "untrusted env must not apply");
         assert_eq!(py.settings.as_ref().and_then(|v| v.get("trusted-setting")).map(|v| v.as_i64().unwrap()), Some(1));
-        assert!(py.settings.as_ref().unwrap().get("python").is_none(), "untrusted settings must not apply");
+        // Catalog-seeded pyright settings legitimately contain "python", but
+        // the untrusted project's python.env must NOT be merged in.
+        assert!(py.settings.as_ref().unwrap().get("python").and_then(|v| v.get("env")).is_none(), "untrusted settings must not apply: {:?}", py.settings);
         assert!(py.initialization_options.is_none());
         assert!(cfg.warnings.iter().any(|w| w.contains("untrusted")), "expected untrusted warning: {:?}", cfg.warnings);
         let _ = std::fs::remove_dir_all(agent.parent().unwrap());
@@ -926,6 +1021,37 @@ mod tests {
         assert_eq!(py.startup_timeout_ms, 120_000);
         assert_eq!(py.max_file_size_bytes, 16 * 1024 * 1024);
         let _ = std::fs::remove_dir_all(agent.parent().unwrap());
+    }
+
+    #[test]
+    fn typescript_selection_by_tsc_layout() {
+        for (tag, has_tsserver, native_wins) in [("tsclassic", true, false), ("tsnative", false, true)] {
+            let (agent, proj) = temp_setup(tag);
+            let tsc_pkg = proj.join("node_modules/typescript");
+            std::fs::create_dir_all(tsc_pkg.join("bin")).unwrap();
+            std::fs::create_dir_all(tsc_pkg.join("lib")).unwrap();
+            std::fs::write(tsc_pkg.join("package.json"), "{}").unwrap();
+            std::fs::write(tsc_pkg.join("bin/tsc"), "#!/bin/sh\n").unwrap();
+            if has_tsserver {
+                std::fs::write(tsc_pkg.join("lib/tsserver.js"), "").unwrap();
+            }
+            std::fs::create_dir_all(proj.join("node_modules/.bin")).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(tsc_pkg.join("bin/tsc"), proj.join("node_modules/.bin/tsc")).unwrap();
+            std::fs::write(agent.join("lsp.json"), r#"{"servers":{"vtsls":{"enabled":false},"typescript-language-server":{"enabled":true},"typescript-native":{"enabled":true}}}"#).unwrap();
+            let trust = TrustStore::new(&agent);
+            let cfg = load_effective_with_paths(&agent.join("lsp.json"), &proj, &trust);
+            let ls_on = cfg.servers.get("typescript-language-server").map(|s| s.enabled).unwrap_or(false);
+            let native_on = cfg.servers.get("typescript-native").map(|s| s.enabled).unwrap_or(false);
+            if native_wins {
+                assert!(native_on && !ls_on, "TS7 layout (no lib/tsserver.js) must pick native: ls={ls_on} native={native_on}");
+            } else {
+                assert!(ls_on && !native_on, "classic layout must pick ts-ls: ls={ls_on} native={native_on}");
+                let init = cfg.servers.get("typescript-language-server").unwrap().initialization_options.clone().unwrap_or(Value::Null);
+                assert!(init.get("tsserver").and_then(|t| t.get("fallbackPath")).is_some(), "fallbackPath injected: {init}");
+            }
+            let _ = std::fs::remove_dir_all(agent.parent().unwrap());
+        }
     }
 
 }

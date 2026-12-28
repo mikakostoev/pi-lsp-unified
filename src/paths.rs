@@ -67,6 +67,17 @@ pub fn find_project_root(start_dir: &Path, markers: &[&str]) -> Option<PathBuf> 
             if d.join(m).exists() {
                 return Some(d.to_path_buf());
             }
+            // Glob markers (`*.sln`, `*.tf`, `*.xcodeproj`): one-level scan.
+            if m.contains('*') || m.contains('?') {
+                if let Ok(rd) = std::fs::read_dir(d) {
+                    for entry in rd.filter_map(|e| e.ok()) {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if glob_match(m, &name) {
+                            return Some(d.to_path_buf());
+                        }
+                    }
+                }
+            }
         }
         dir = d.parent();
     }
@@ -305,6 +316,24 @@ pub fn to_lsp_position(line1: u64, col1: u64) -> Result<(u64, u64), String> {
         return Err(format!("line/column are 1-based, got ({line1},{col1})"));
     }
     Ok((line1 - 1, col1 - 1))
+}
+
+/// Byte index in `line` corresponding to a UTF-16 column.
+pub fn utf16_col_to_byte_idx(line: &str, col: usize) -> Option<usize> {
+    if col == 0 {
+        return Some(0);
+    }
+    let mut units = 0usize;
+    for (idx, ch) in line.char_indices() {
+        units += ch.len_utf16();
+        if units == col {
+            return Some(idx + ch.len_utf8());
+        }
+        if units > col {
+            return None; // column lands inside a surrogate pair
+        }
+    }
+    if units == col { Some(line.len()) } else { None }
 }
 
 pub fn utf16_len(s: &str) -> usize {

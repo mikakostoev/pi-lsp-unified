@@ -76,6 +76,9 @@ pub struct Manager {
     /// Set when the daemon is shutting down: ensure_client must not spawn
     /// new servers after stop_all() took its snapshot (orphan prevention).
     stopping: std::sync::atomic::AtomicBool,
+    /// Server-initiated applyEdit executions, drained by the daemon to
+    /// re-sync affected documents. Bounded ring (128 entries).
+    apply_log: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(std::path::PathBuf, crate::edits::ExecutedChange)>>>,
 }
 
 pub struct ResolvedBinary {
@@ -101,6 +104,7 @@ impl Manager {
             diagnostics: Arc::new(DiagnosticsStore::new()),
             handles: Mutex::new(HashMap::new()),
             stopping: std::sync::atomic::AtomicBool::new(false),
+            apply_log: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         }
     }
 
@@ -125,6 +129,7 @@ impl Manager {
         vars.insert("root".into(), root.to_string_lossy().into_owned());
         vars.insert("workspace".into(), root.to_string_lossy().into_owned());
         vars.insert("installBin".into(), installer::managed_bin_dir().to_string_lossy().into_owned());
+        vars.insert("pid".into(), std::process::id().to_string());
         vars.insert("installDir".into(), installer::packages_dir(&def.id).to_string_lossy().into_owned());
         if let Some(f) = file {
             vars.insert("file".into(), f.to_string_lossy().into_owned());
@@ -148,6 +153,30 @@ impl Manager {
     }
 
     /// Resolve the executable for a server definition (no install unless auto mode).
+    /// Project-local binaries (node_modules/.bin, .venv/bin, bin/) are only
+    /// executed for roots whose project config is trusted by hash — a cloned
+    /// repo must never get its planted `node_modules/.bin/<server>` run just
+    /// because a file was opened.
+    fn local_bin_trusted(&self, root: &Path) -> bool {
+        let Some(cfgp) = paths::find_project_config(root) else { return false };
+        let Some(proj_root) = cfgp.parent().and_then(|p| p.parent()) else { return false };
+        let Ok(bytes) = std::fs::read(&cfgp) else { return false };
+        self.trust.is_trusted(&paths::canonical(proj_root), &crate::trust::sha256_hex(&bytes))
+    }
+
+    fn find_local_bin(root: &Path, name: &str) -> Option<PathBuf> {
+        for cand in [
+            root.join("node_modules").join(".bin").join(name),
+            root.join(".venv").join("bin").join(name),
+            root.join("bin").join(name),
+        ] {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
     pub async fn resolve_binary(&self, def: &EffectiveServer, root: &Path, file: Option<&Path>) -> LspResult<ResolvedBinary> {
         let cfg = self.effective_config();
         self.resolve_binary_with_cfg(def, root, file, &cfg).await
@@ -211,6 +240,13 @@ impl Manager {
                 return Ok(ResolvedBinary { path: p, args: args_tmpl.clone(), source: src.to_string() });
             }
         }
+        // 2b) project-local bin for trusted roots (managed > local > PATH)
+        if !def.custom_bin && self.local_bin_trusted(root) {
+            let lookup_name = Path::new(&bin_tmpl).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| bin_tmpl.clone());
+            if let Some(p) = Self::find_local_bin(root, &lookup_name) {
+                return Ok(ResolvedBinary { path: p, args: args_tmpl.clone(), source: "local".into() });
+            }
+        }
         // 3) PATH (substituted bin may still be elaborate: use its file name)
         let lookup_name = Path::new(&bin_tmpl).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| bin_tmpl.clone());
         if let Some(p) = paths::find_in_path(&lookup_name) {
@@ -257,6 +293,12 @@ impl Manager {
         }
         if def.id == "jdtls" && !def.custom_bin && installer::find_jdtls_jar().is_some() {
             return Some((PathBuf::from("java"), "managed-jdtls".to_string()));
+        }
+        if !def.custom_bin && self.local_bin_trusted(root) {
+            let lookup_name = Path::new(&bin_tmpl).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| bin_tmpl.clone());
+            if let Some(p) = Self::find_local_bin(root, &lookup_name) {
+                return Some((p, "local".to_string()));
+            }
         }
         paths::find_in_path(&bin_tmpl).map(|p| (p, "path".to_string()))
     }
@@ -358,6 +400,29 @@ impl Manager {
         };
         match spawn_client(spec, self.diagnostics.clone()).await {
             Ok(client) => {
+                {
+                    let cap = def.max_file_size_bytes;
+                    let apply_log = self.apply_log.clone();
+                    let root_for_log = root_c.clone();
+                    client.set_apply_edit_handler(std::sync::Arc::new(move |edit: serde_json::Value| {
+                        let mut executed = Vec::new();
+                        match crate::edits::apply_workspace_edit(&edit, cap, &mut executed) {
+                            Ok(()) => {
+                                if let Ok(mut g) = apply_log.lock() {
+                                    for ex in executed {
+                                        g.push_back((root_for_log.clone(), ex));
+                                        while g.len() > 128 { g.pop_front(); }
+                                    }
+                                }
+                                true
+                            }
+                            Err(e) => {
+                                crate::log(&format!("server workspace/applyEdit failed: {e}"));
+                                false
+                            }
+                        }
+                    }));
+                }
                 h.client = Some(client.clone());
                 h.fingerprint = Some(fingerprint);
                 h.state = "running".to_string();
@@ -503,6 +568,58 @@ impl Manager {
             }
         }
         stopped
+    }
+
+    /// Take (and clear) server-initiated applyEdit executions for a root.
+    pub fn drain_apply_log(&self, root: &Path) -> Vec<crate::edits::ExecutedChange> {
+        let Ok(mut g) = self.apply_log.lock() else { return Vec::new() };
+        let mut out = Vec::new();
+        let mut keep = std::collections::VecDeque::new();
+        while let Some((r, ex)) = g.pop_front() {
+            if r == root { out.push(ex); } else { keep.push_back((r, ex)); }
+        }
+        *g = keep;
+        out
+    }
+
+    /// Snapshot of currently running clients (never spawns). Used by the
+    /// daemon watcher and the renameFile all-servers fan-out.
+    pub async fn running_clients(&self) -> Vec<(String, PathBuf, Arc<LspClient>)> {
+        let snapshot: Vec<(ServerKey, Arc<Mutex<Handle>>)> = {
+            let g = self.handles.lock().await;
+            g.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let mut out = Vec::new();
+        for (key, slot) in snapshot {
+            if let Ok(h) = slot.try_lock() {
+                if let Some(c) = &h.client {
+                    if c.is_alive() {
+                        out.push((key.0.clone(), key.1.clone(), c.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Wait (bounded) for a running server to finish signalling index
+    /// readiness. Returns immediately when the server never signalled
+    /// loading, so non-progress servers pay no delay.
+    pub async fn wait_index_ready(&self, server_id: &str, root: &Path, budget_ms: u64) -> bool {
+        let Some(client) = self.client_for(server_id, root).await else { return false };
+        if !client.index_loading() {
+            return client.index_ready();
+        }
+        let deadline = Instant::now() + Duration::from_millis(budget_ms);
+        loop {
+            if client.index_ready() || !client.is_alive() {
+                return client.index_ready();
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     pub async fn stop_all(&self) {

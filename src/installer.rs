@@ -5,7 +5,7 @@
 //!  - system:  PATH lookup only — system binaries are never modified/deleted
 //! Lockfile: `lsp.lock.json`, written atomically (tmp + rename).
 
-use crate::catalog::{clangd_target, platform_config_dirname, target_triple, InstallSpec, InstallerKind};
+use crate::catalog::{clangd_target, os_short, platform_config_dirname, target_triple, InstallSpec, InstallerKind};
 use crate::config::{managed_root, EffectiveServer};
 use crate::error::{LspError, LspResult};
 use crate::paths;
@@ -174,6 +174,7 @@ fn asset_url(spec: &InstallSpec, version: &str) -> LspResult<(String, String)> {
     let os = match std::env::consts::OS { "macos" => "apple-darwin", "linux" => "unknown-linux-gnu", "windows" => "pc-windows-msvc", o => o };
     let asset = asset_template
         .replace("{target}", &target_triple())
+        .replace("{os_short}", &os_short())
         .replace("{clangd_target}", &clangd_target())
         .replace("{version}", version)
         .replace("{os}", os)

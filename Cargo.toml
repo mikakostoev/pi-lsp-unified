@@ -19,7 +19,7 @@ doc = false
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "process", "io-util", "sync", "time", "fs", "signal", "macros", "io-std"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "process", "io-util", "sync", "time", "fs", "signal", "macros", "io-std", "net"] }
 sha2 = "0.10"
 
 [profile.release]

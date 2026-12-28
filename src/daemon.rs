@@ -12,7 +12,7 @@ use crate::config::{agent_dir, load_effective, managed_root, server_for_file};
 use crate::diagnostics::{format_diagnostics_block, sort_diagnostics, severity_name};
 use crate::error::{LspError, LspResult};
 use crate::installer;
-use crate::manager::{server_key, Manager};
+use crate::manager::{server_key, Manager, PreparedFile};
 use crate::paths;
 use crate::trust::TrustStore;
 use serde_json::{json, Value};
@@ -75,6 +75,10 @@ pub struct Daemon {
     pub manager: Arc<Manager>,
     pub trust: Arc<TrustStore>,
     pub cache: Arc<ResultCache>,
+    /// Polling watcher registry: uri -> (path, mtime_ms, len). Only files
+    /// already open in a running server are tracked.
+    watch: Arc<std::sync::Mutex<std::collections::HashMap<String, (PathBuf, i64, u64)>>>,
+    watch_started: std::sync::atomic::AtomicBool,
 }
 
 impl Daemon {
@@ -88,10 +92,144 @@ impl Daemon {
             ttl: Duration::from_millis(cfg.pagination.ttl_ms.max(1000)),
         }));
         manager.clone().spawn_idle_sweep();
-        Self { manager, trust, cache }
+        Self {
+            manager,
+            trust,
+            cache,
+            watch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            watch_started: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     pub async fn run(self: Arc<Self>) -> i32 {
+        self.ensure_watcher();
+        // Shared-daemon mode: $PI_LSP_SOCKET set => serve the Unix socket
+        // instead of stdio (stdio would be EOF immediately for a detached
+        // process). The shim stays connected per session; the daemon
+        // lingers $PI_LSP_LINGER_MS (default 5 min) after the last client.
+        if let Ok(path) = std::env::var("PI_LSP_SOCKET") {
+            if !path.trim().is_empty() {
+                let linger_ms: u64 = std::env::var("PI_LSP_LINGER_MS").ok()
+                    .and_then(|v| v.parse().ok()).unwrap_or(300_000);
+                self.run_socket(path, linger_ms).await;
+                return 0;
+            }
+        }
+        self.run_stdio().await
+    }
+
+    /// Shared socket daemon: multiple Pi sessions (same cwd) share one
+    /// daemon — and therefore one language server per (server, root).
+    /// NDJSON lines identical to the stdio protocol. Exits after
+    /// `linger_ms` with no connected clients; a `shutdown` request stops
+    /// servers and exits immediately.
+    async fn run_socket(self: Arc<Self>, path: String, linger_ms: u64) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use tokio::net::UnixListener;
+            let p = PathBuf::from(&path);
+            if p.exists() {
+                if tokio::net::UnixStream::connect(&p).await.is_ok() {
+                    crate::log("socket daemon: another daemon already owns this socket; exiting");
+                    return;
+                }
+                let _ = std::fs::remove_file(&p);
+            }
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let listener = match UnixListener::bind(&p) {
+                Ok(l) => l,
+                Err(e) => {
+                    crate::log(&format!("socket daemon: bind {path} failed: {e}"));
+                    return;
+                }
+            };
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+            crate::log(&format!("socket daemon listening on {path} (linger {linger_ms}ms)"));
+            let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let last_activity = Arc::new(std::sync::Mutex::new(Instant::now()));
+            let force_exit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            loop {
+                tokio::select! {
+                    accept = listener.accept() => {
+                        match accept {
+                            Ok((stream, _)) => {
+                                conns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                if let Ok(mut g) = last_activity.lock() { *g = Instant::now(); }
+                                let daemon = self.clone();
+                                let conns2 = conns.clone();
+                                let la = last_activity.clone();
+                                let fe = force_exit.clone();
+                                tokio::spawn(async move {
+                                    daemon.serve_socket_conn(stream, fe).await;
+                                    conns2.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                    if let Ok(mut g) = la.lock() { *g = Instant::now(); }
+                                });
+                            }
+                            Err(e) => {
+                                crate::log(&format!("socket accept failed: {e}"));
+                                break;
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                        let idle = last_activity.lock().map(|g| g.elapsed() >= Duration::from_millis(linger_ms)).unwrap_or(false);
+                        if force_exit.load(std::sync::atomic::Ordering::SeqCst)
+                            || (conns.load(std::sync::atomic::Ordering::SeqCst) == 0 && idle) {
+                            crate::log("socket daemon stopping (linger expired or shutdown)");
+                            break;
+                        }
+                    }
+                }
+            }
+            self.manager.stop_all().await;
+            let _ = std::fs::remove_file(&p);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (path, linger_ms);
+            crate::log("socket daemon unsupported on this platform");
+        }
+    }
+
+    #[cfg(unix)]
+    async fn serve_socket_conn(self: Arc<Self>, stream: tokio::net::UnixStream, force_exit: Arc<std::sync::atomic::AtomicBool>) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let req: Value = match serde_json::from_str(&line) {
+                Ok(v) => v,
+                Err(e) => {
+                    let resp = json!({"id": null, "error": {"code": "PROTOCOL", "message": format!("invalid JSON line: {e}")}});
+                    if write_line_socket(&mut writer, &resp).await.is_err() { break; }
+                    continue;
+                }
+            };
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("").to_string();
+            let params = req.get("params").cloned().unwrap_or(json!({}));
+            if method == "shutdown" {
+                let _ = write_line_socket(&mut writer, &json!({"id": id, "result": {"ok": true}})).await;
+                force_exit.store(true, std::sync::atomic::Ordering::SeqCst);
+                break;
+            }
+            let resp = match self.dispatch(&method, &params).await {
+                Ok(result) => json!({"id": id, "result": result}),
+                Err(e) => json!({"id": id, "error": {"code": e.code, "message": e.message}}),
+            };
+            if write_line_socket(&mut writer, &resp).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    async fn run_stdio(self: Arc<Self>) -> i32 {
         let stdin = tokio::io::stdin();
         let mut lines = BufReader::new(stdin).lines();
         let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
@@ -201,6 +339,12 @@ impl Daemon {
             "documentSymbols" => self.document_symbols(params).await,
             "workspaceSymbols" => self.workspace_symbols(params).await,
             "more" => self.more(params).await,
+            "rename" => self.rename_tool(params).await,
+            "codeAction" => self.code_action_tool(params).await,
+            "renameFile" => self.rename_file_tool(params).await,
+            "request" => self.raw_request(params).await,
+            "capabilities" => self.capabilities_tool(params).await,
+            "workspaceDiagnostics" => self.check_diagnostics(params).await,
             "warmup" => self.warmup(params).await,
             other => Err(LspError::protocol(format!("unknown method '{other}'"))),
         }
@@ -228,6 +372,7 @@ impl Daemon {
                 "installer": def.install.as_ref().map(|i| installer_kind_name(i)),
                 "lazy": def.lazy,
                 "enabled": def.enabled,
+                "isLinter": def.is_linter,
             })
         }).collect()
     }
@@ -607,6 +752,152 @@ impl Daemon {
         Ok(json!({"text": text, "details": details_page("diagnostics", &def_id, &root, &abs, first, total, page_size.min(total), result_id)}))
     }
 
+    /// Start the polling watcher exactly once (called from run()).
+    fn ensure_watcher(self: &Arc<Self>) {
+        if self.watch_started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                daemon.poll_once().await;
+            }
+        });
+    }
+
+    /// For every document open in a running server, stat the file; when it
+    /// changed on disk behind our back, re-sync (didChange/didOpen) so the
+    /// server index tracks external edits without a probe request.
+    async fn poll_once(&self) {
+        let clients = self.manager.running_clients().await;
+        if clients.is_empty() {
+            return;
+        }
+        let mut open_uris: Vec<String> = Vec::new();
+        for (_sid, _root, client) in &clients {
+            for uri in client.open_documents().await {
+                open_uris.push(uri);
+            }
+        }
+        // Prune registry entries no longer open anywhere.
+        {
+            let Ok(mut g) = self.watch.lock() else { return };
+            g.retain(|uri, _| open_uris.contains(uri));
+        }
+        for uri in open_uris {
+            let Some(path) = paths::from_file_uri(&uri) else { continue };
+            let Ok(md) = std::fs::metadata(&path) else { continue };
+            if !md.is_file() {
+                continue;
+            }
+            let mtime_ms = md.modified().ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let len = md.len();
+            let changed = {
+                let Ok(mut g) = self.watch.lock() else { continue };
+                match g.get(&uri) {
+                    Some((_, m, l)) => {
+                        let c = *m != mtime_ms || *l != len;
+                        if c {
+                            g.insert(uri.clone(), (path.clone(), mtime_ms, len));
+                        }
+                        c
+                    }
+                    None => {
+                        g.insert(uri.clone(), (path.clone(), mtime_ms, len));
+                        false
+                    }
+                }
+            };
+            if changed {
+                if let Ok(prep) = self.manager.prepare_file(&path).await {
+                    let _ = self.manager.sync_prepared(&prep, true).await;
+                }
+            }
+        }
+    }
+
+    /// Merge server-side effects into a fresh diagnostics answer: re-sync
+    /// documents the server edited via workspace/applyEdit, and merge
+    /// pull-diagnostics (textDocument/diagnostic) when supported.
+    async fn enrich_diagnostics(&self, prep: &PreparedFile, file: &Path, mut items: Vec<Value>) -> Vec<Value> {
+        for ex in self.manager.drain_apply_log(&prep.root) {
+            if let Some(p) = paths::from_file_uri(&ex.uri) {
+                if p != *file {
+                    if let Ok(p2) = self.manager.prepare_file(&p).await {
+                        let _ = self.manager.sync_prepared(&p2, true).await;
+                    }
+                }
+            }
+        }
+        for it in self.pull_diagnostics(prep).await {
+            if !items.iter().any(|o| diag_same(o, &it)) {
+                items.push(it);
+            }
+        }
+        items
+    }
+
+    async fn pull_diagnostics(&self, prep: &PreparedFile) -> Vec<Value> {
+        let caps = prep.client.caps();
+        if caps.get("textDocument").and_then(|t| t.get("diagnostic")).is_none() {
+            return Vec::new();
+        }
+        match prep.client.request("textDocument/diagnostic", json!({"textDocument": {"uri": prep.uri}}), 10_000).await {
+            Ok(resp) => resp.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+                .into_iter().filter_map(normalize_pull_diag).collect(),
+            Err(e) => {
+                crate::log(&format!("pull diagnostics via {} failed: {e}", prep.def.id));
+                Vec::new()
+            }
+        }
+    }
+
+    /// Spawn the real toolchain checker for the workspace. Returns capped
+    /// human-readable error lines; None when no checker maps to the server.
+    async fn run_workspace_checker(&self, prep: &PreparedFile) -> Option<Vec<String>> {
+        let (bin, args): (PathBuf, Vec<String>) = match prep.def.id.as_str() {
+            "rust-analyzer" => (PathBuf::from("cargo"), vec!["check".into(), "--message-format=json".into()]),
+            "vtsls" | "typescript-language-server" | "typescript-native" => (PathBuf::from("npx"), vec!["tsc".into(), "--noEmit".into(), "--pretty".into(), "false".into()]),
+            "gopls" => (PathBuf::from("go"), vec!["vet".into(), "./...".into()]),
+            "pyright" | "basedpyright" => {
+                let (path, _) = self.manager.resolve_binary_quick(&prep.def, &prep.root)?;
+                (path, Vec::new())
+            }
+            _ => return None,
+        };
+        let out = tokio::process::Command::new(&bin)
+            .args(&args)
+            .current_dir(&prep.root)
+            .env_clear()
+            .envs(crate::client::allowed_env())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .ok()?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let lines: Vec<String> = match prep.def.id.as_str() {
+            "rust-analyzer" => {
+                let parsed = parse_cargo_messages(&stdout);
+                if parsed.is_empty() {
+                    stderr.lines().filter(|l| l.contains("error")).take(20).map(|l| l.trim().to_string()).collect()
+                } else {
+                    parsed
+                }
+            }
+            "vtsls" | "typescript-language-server" | "typescript-native" =>
+                stdout.lines().filter(|l| l.contains(": error TS")).take(20).map(|l| l.trim().to_string()).collect(),
+            "gopls" =>
+                stderr.lines().take(20).map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
+            _ => stdout.lines().filter(|l| l.contains(": error:")).take(20).map(|l| l.trim().to_string()).collect(),
+        };
+        Some(lines)
+    }
+
     async fn check_diagnostics(&self, params: &Value) -> LspResult<Value> {
         let file = file_param(params)?;
         let cfg = self.manager.effective_config();
@@ -629,13 +920,32 @@ impl Daemon {
         let seq_before = self.manager.diag_seq(&prep.def.id, &prep.root, &prep.uri);
         self.manager.sync_prepared(&prep, true).await?;
         let items = self.manager.wait_for_diagnostics(&prep.def.id, &prep.root, &prep.uri, seq_before, wait_ms).await;
+        let items = self.enrich_diagnostics(&prep, &file, items).await;
         let _ = server_key(&prep.def.id, &prep.root);
         self.manager.note_request(&server_key(&prep.def.id, &prep.root)).await;
         let groups = vec![(prep.def.id.clone(), crate::diagnostics::with_uri(items.clone(), &prep.uri))];
         let block = format_diagnostics_block(&groups, &prep.root, cfg.diagnostics.max_items, cfg.diagnostics.show_clean, Some(&format!("{}: no diagnostics", prep.def.id)));
+        // Whole-workspace check via the real toolchain checker, only when
+        // this file already has diagnostics and the feature is enabled.
+        let mut workspace_note: Option<String> = None;
+        if cfg.diagnostics.workspace_check && !items.is_empty() {
+            if let Ok(Some(lines)) = tokio::time::timeout(Duration::from_secs(65), self.run_workspace_checker(&prep)).await {
+                if !lines.is_empty() {
+                    workspace_note = Some(lines.join("\n"));
+                }
+            }
+        }
+        let mut text = block.unwrap_or_default();
+        if let Some(note) = &workspace_note {
+            let capped: Vec<&str> = note.lines().take(20).collect();
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&format!("\nWorkspace check ({}):\n{}", prep.def.id, capped.join("\n")));
+        }
         Ok(json!({
-            "text": block.unwrap_or_default(),
-            "details": {"ok": true, "serverId": prep.def.id, "rootDir": prep.root.to_string_lossy(), "filePath": prep.uri, "items": items},
+            "text": text,
+            "details": {"ok": true, "serverId": prep.def.id, "rootDir": prep.root.to_string_lossy(), "filePath": prep.uri, "items": items, "workspaceCheck": workspace_note.as_ref().map(|n| json!(n.lines().count())).unwrap_or(Value::Null)},
         }))
     }
 
@@ -697,6 +1007,457 @@ impl Daemon {
         text.push_str(&format_location_lines(&first, &prep.root));
         text.push_str(&page_footer(first.len(), total, result_id.as_deref()));
         Ok(json!({"text": text.trim_end().to_string(), "details": details_page(kind, &prep.def.id, &prep.root, &file, first, total, first_len_hint(total, page_size), result_id)}))
+    }
+
+    /// Re-sync documents touched by an applied edit (best effort).
+    async fn resync_executed(&self, executed: &[crate::edits::ExecutedChange]) {
+        for ex in executed {
+            if let Some(p) = paths::from_file_uri(&ex.uri) {
+                if let Ok(prep) = self.manager.prepare_file(&p).await {
+                    let _ = self.manager.sync_prepared(&prep, true).await;
+                }
+            }
+            if let Some(old) = &ex.old_uri {
+                if let Some(p) = paths::from_file_uri(old) {
+                    if let Ok(prep) = self.manager.prepare_file(&p).await {
+                        let _ = self.manager.sync_prepared(&prep, true).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Execute one LSP Command, applying a WorkspaceEdit-shaped response.
+    /// workDoneToken-carrying commands are refused (no progress plumbing).
+    async fn execute_command_apply(
+        &self,
+        client: &Arc<crate::client::LspClient>,
+        command: &Value,
+        cap: u64,
+        executed: &mut Vec<crate::edits::ExecutedChange>,
+    ) -> LspResult<String> {
+        let (title, cmd_name, arguments) = match command {
+            Value::String(s) => (s.clone(), s.clone(), json!([])),
+            Value::Object(_) => {
+                if command.get("workDoneToken").is_some() {
+                    return Err(LspError::protocol("command carries a workDoneToken; refusing to execute"));
+                }
+                (
+                    command.get("title").and_then(|t| t.as_str()).unwrap_or("").to_string(),
+                    command.get("command").and_then(|c| c.as_str()).unwrap_or("").to_string(),
+                    command.get("arguments").cloned().unwrap_or(json!([])),
+                )
+            }
+            _ => return Err(LspError::protocol("command is neither a string nor an object")),
+        };
+        if cmd_name.is_empty() {
+            return Err(LspError::protocol("command has no 'command' name"));
+        }
+        let resp = client.request("workspace/executeCommand", json!({"command": cmd_name, "arguments": arguments}), 30_000).await?;
+        if resp.is_object() && (resp.get("changes").is_some() || resp.get("documentChanges").is_some()) {
+            crate::edits::apply_workspace_edit(&resp, cap, executed)?;
+        }
+        Ok(title)
+    }
+
+    async fn rename_tool(&self, params: &Value) -> LspResult<Value> {
+        let (file, line, character) = file_pos_params(params)?;
+        let new_name = params.get("newName").or_else(|| params.get("name")).and_then(|v| v.as_str())
+            .ok_or_else(|| LspError::protocol("missing 'newName'"))?.to_string();
+        let apply = params.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
+        let prep = self.manager.prepare_file(&file).await?;
+        crate::manager::validate(&prep.text, line, character)?;
+        require_capability(&prep.client, "renameProvider", "rename")?;
+        self.manager.sync_prepared(&prep, false).await?;
+        let pp = pos_params(&prep.uri, line, character);
+        // prepareRename when the server supports it: null/false = not renameable here.
+        let caps = prep.client.caps();
+        let prepare_supported = caps.get("renameProvider").and_then(|r| r.get("prepareSupport")).and_then(|v| v.as_bool()).unwrap_or(false);
+        if prepare_supported {
+            let pr = prep.client.request("textDocument/prepareRename", pp.clone(), NAV_TIMEOUT_MS).await?;
+            if pr.is_null() || pr == Value::Bool(false) {
+                return Err(LspError::protocol("prepareRename: this position does not reference a renameable symbol"));
+            }
+        }
+        let mut req = pp;
+        req["newName"] = json!(new_name);
+        let edit = prep.client.request("textDocument/rename", req, 30_000).await?;
+        if !edit.is_object() {
+            return Err(LspError::protocol("rename returned a non-object WorkspaceEdit"));
+        }
+        self.manager.note_request(&server_key(&prep.def.id, &prep.root)).await;
+        let cap = prep.def.max_file_size_bytes;
+        let mut executed: Vec<crate::edits::ExecutedChange> = Vec::new();
+        let mut applied = false;
+        let mut apply_error: Option<String> = None;
+        if apply {
+            match crate::edits::apply_workspace_edit(&edit, cap, &mut executed) {
+                Ok(()) => {
+                    applied = true;
+                    self.resync_executed(&executed).await;
+                }
+                Err(e) => apply_error = Some(e.to_string()),
+            }
+        }
+        let preview = crate::edits::format_workspace_edit(&edit, &prep.root);
+        let mut text = if apply {
+            if applied {
+                format!("Renamed to '{new_name}'. Applied {} change(s).\n\n{preview}", executed.len())
+            } else {
+                format!("Rename computed but NOT applied ({})\n\n{preview}", apply_error.as_deref().unwrap_or("unknown error"))
+            }
+        } else {
+            format!("Rename preview for '{new_name}' (apply=false; nothing written).\n\n{preview}")
+        };
+        let executed_json: Vec<Value> = executed.iter().map(|e| json!({"kind": e.kind, "uri": e.uri})).collect();
+        Ok(json!({
+            "text": text.trim_end().to_string(),
+            "details": {
+                "ok": true, "kind": "rename", "serverId": prep.def.id, "rootDir": prep.root.to_string_lossy(),
+                "filePath": file.to_string_lossy(), "newName": new_name, "applied": applied,
+                "applyError": apply_error, "changes": executed_json,
+                "edit": if applied { Value::Null } else { edit },
+            }
+        }))
+    }
+
+    async fn code_action_tool(&self, params: &Value) -> LspResult<Value> {
+        let (file, line, character) = file_pos_params(params)?;
+        let prep = self.manager.prepare_file(&file).await?;
+        crate::manager::validate(&prep.text, line, character)?;
+        require_capability(&prep.client, "codeActionProvider", "codeAction")?;
+        self.manager.sync_prepared(&prep, false).await?;
+        let range = params.get("range").cloned().unwrap_or_else(|| json!({
+            "start": {"line": line, "character": character},
+            "end": {"line": line, "character": character},
+        }));
+        let (_, recorded) = self.manager.diagnostics.snapshot(&(prep.def.id.clone(), prep.root.clone(), prep.uri.clone()));
+        let mut ctx = json!({"diagnostics": recorded});
+        if let Some(only) = params.get("only") {
+            ctx["only"] = only.clone();
+        }
+        let resp = prep.client.request("textDocument/codeAction", json!({
+            "textDocument": {"uri": prep.uri},
+            "range": range,
+            "context": ctx,
+        }), NAV_TIMEOUT_MS).await?;
+        self.manager.note_request(&server_key(&prep.def.id, &prep.root)).await;
+        // Normalize CodeAction | Command union items.
+        #[derive(Clone)]
+        struct Action { title: String, kind: Option<String>, edit: Option<Value>, command: Option<Value> }
+        let mut actions: Vec<Action> = Vec::new();
+        for item in resp.as_array().cloned().unwrap_or_default() {
+            if let Some(cmd) = item.get("command").and_then(|c| c.as_str()) {
+                if item.get("kind").is_none() && item.get("edit").is_none() {
+                    actions.push(Action {
+                        title: item.get("title").and_then(|t| t.as_str()).unwrap_or(cmd).to_string(),
+                        kind: None, edit: None, command: Some(item.clone()),
+                    });
+                    continue;
+                }
+            }
+            actions.push(Action {
+                title: item.get("title").and_then(|t| t.as_str()).unwrap_or("").to_string(),
+                kind: item.get("kind").and_then(|k| k.as_str()).map(|s| s.to_string()),
+                edit: item.get("edit").cloned(),
+                command: item.get("command").cloned(),
+            });
+        }
+        // Resolve unresolved actions when the server supports it.
+        let caps = prep.client.caps();
+        let resolve_ok = caps.get("codeActionProvider").and_then(|c| c.get("resolveProvider")).and_then(|v| v.as_bool()).unwrap_or(false);
+        if resolve_ok {
+            let raw_items = resp.as_array().cloned().unwrap_or_default();
+            for (i, raw) in raw_items.iter().enumerate() {
+                if i >= actions.len() {
+                    break;
+                }
+                if raw.get("data").is_some() && actions[i].edit.is_none() && actions[i].command.is_none() {
+                    if let Ok(resolved) = prep.client.request("codeAction/resolve", raw.clone(), NAV_TIMEOUT_MS).await {
+                        if let Some(e) = resolved.get("edit").cloned() {
+                            actions[i].edit = Some(e);
+                        }
+                        if let Some(c) = resolved.get("command").cloned() {
+                            actions[i].command = Some(c);
+                        }
+                        if let Some(t) = resolved.get("title").and_then(|v| v.as_str()) {
+                            actions[i].title = t.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        let summaries: Vec<Value> = actions.iter().enumerate().map(|(i, a)| json!({
+            "index": i, "title": a.title, "kind": a.kind,
+            "hasEdit": a.edit.is_some(), "hasCommand": a.command.is_some(),
+        })).collect();
+        let total = actions.len();
+        // Selection: params.action (number index | title substring) or params.index.
+        let selector = params.get("action").or_else(|| params.get("index")).cloned();
+        let selected: Option<usize> = match &selector {
+            Some(Value::Number(n)) => n.as_u64().and_then(|u| usize::try_from(u).ok()),
+            Some(Value::String(q)) => {
+                let ql = q.to_lowercase();
+                actions.iter().position(|a| a.title.to_lowercase().contains(&ql))
+            }
+            _ => None,
+        };
+        let cap = prep.def.max_file_size_bytes;
+        let mut executed: Vec<crate::edits::ExecutedChange> = Vec::new();
+        let mut applied = false;
+        let mut selected_title: Option<String> = None;
+        let mut errors: Vec<String> = Vec::new();
+        if let Some(idx) = selected {
+            if idx >= actions.len() {
+                return Err(LspError::protocol(format!("action index {idx} out of range ({total} actions)")));
+            }
+            let action = actions[idx].clone();
+            selected_title = Some(action.title.clone());
+            if let Some(edit) = &action.edit {
+                if let Err(e) = crate::edits::apply_workspace_edit(edit, cap, &mut executed) {
+                    errors.push(e.to_string());
+                }
+            }
+            if let Some(cmd) = &action.command {
+                match self.execute_command_apply(&prep.client, cmd, cap, &mut executed).await {
+                    Ok(_) => {}
+                    Err(e) => errors.push(e.to_string()),
+                }
+            }
+            applied = errors.is_empty();
+            if applied {
+                self.resync_executed(&executed).await;
+            }
+        }
+        let mut text = if let Some(title) = &selected_title {
+            if applied {
+                format!("Ran code action '{title}'. Applied {} change(s).", executed.len())
+            } else {
+                format!("Code action '{title}' failed: {}", errors.join("; "))
+            }
+        } else {
+            let mut t = format!("Found {total} code actions");
+            for s in &summaries {
+                t.push_str(&format!("\n[{}] {} ({}){}", s["index"], s["title"], s["kind"].as_str().unwrap_or("-"), if s["hasEdit"].as_bool().unwrap_or(false) { " [edit]" } else { "" }));
+            }
+            t.push_str("\nCall again with action=<index or title substring> to run one.");
+            t
+        };
+        let executed_json: Vec<Value> = executed.iter().map(|e| json!({"kind": e.kind, "uri": e.uri})).collect();
+        Ok(json!({
+            "text": text.trim_end().to_string(),
+            "details": {
+                "ok": true, "kind": "codeAction", "serverId": prep.def.id, "rootDir": prep.root.to_string_lossy(),
+                "filePath": file.to_string_lossy(), "total": total, "actions": summaries,
+                "selectedIndex": selected, "selectedTitle": selected_title, "applied": applied,
+                "errors": errors, "changes": executed_json,
+            }
+        }))
+    }
+
+    async fn rename_file_tool(&self, params: &Value) -> LspResult<Value> {
+        let old_s = params.get("oldPath").or_else(|| params.get("filePath")).or_else(|| params.get("path")).and_then(|v| v.as_str())
+            .ok_or_else(|| LspError::protocol("missing 'oldPath'"))?.to_string();
+        let new_s = params.get("newPath").and_then(|v| v.as_str())
+            .ok_or_else(|| LspError::protocol("missing 'newPath'"))?.to_string();
+        let old_abs = abs_file(&self.manager.cwd, Path::new(&old_s));
+        let new_abs = if Path::new(&new_s).is_absolute() {
+            paths::canonical(Path::new(&new_s))
+        } else {
+            abs_file(&self.manager.cwd, Path::new(&new_s))
+        };
+        if old_abs == new_abs {
+            return Ok(json!({"text": "Path unchanged.", "details": {"ok": true, "kind": "renameFile", "applied": false, "noop": true}}));
+        }
+        if !old_abs.exists() {
+            return Err(LspError::new("NOT_FOUND", format!("source path does not exist: {}", old_abs.display())));
+        }
+        let prep = self.manager.prepare_file(&old_abs).await?;
+        let old_uri = paths::to_file_uri(&old_abs);
+        let new_uri = paths::to_file_uri(&new_abs);
+        // willRename fan-out: the file's server plus other running servers
+        // on the same root that advertise file operations.
+        let mut candidates: Vec<(String, Arc<crate::client::LspClient>)> = vec![(prep.def.id.clone(), prep.client.clone())];
+        for (sid, rroot, c) in self.manager.running_clients().await {
+            if rroot == prep.root && sid != prep.def.id {
+                candidates.push((sid, c));
+            }
+        }
+        let mut edit_values: Vec<Value> = Vec::new();
+        for (sid, c) in &candidates {
+            let caps = c.caps();
+            let Some(fo) = caps.get("fileOperationProvider") else { continue };
+            if fo.get("willRename").is_none() && fo.get("rename").is_none() {
+                continue;
+            }
+            match c.request("workspace/willRenameFiles", json!({"files": [{"oldUri": old_uri, "newUri": new_uri}]}), 30_000).await {
+                Ok(v) if !v.is_null() => edit_values.push(v),
+                Ok(_) => {}
+                Err(e) => crate::log(&format!("willRenameFiles via {sid} failed: {e}")),
+            }
+        }
+        let coalesced = crate::edits::coalesce_workspace_edits(&edit_values);
+        let ops = crate::edits::plan_document_changes(&coalesced)?;
+        let mut pre_ops: Vec<crate::edits::ExecOp> = Vec::new();
+        let mut post_ops: Vec<crate::edits::ExecOp> = Vec::new();
+        for op in ops {
+            match op {
+                crate::edits::ExecOp::TextEdits { uri, edits } => {
+                    match paths::from_file_uri(&uri) {
+                        Some(p) if p.starts_with(&old_abs) => {
+                            let remapped = p.strip_prefix(&old_abs).map(|r| new_abs.join(r)).unwrap_or(new_abs.clone());
+                            post_ops.push(crate::edits::ExecOp::TextEdits { uri: paths::to_file_uri(&remapped), edits });
+                        }
+                        _ => pre_ops.push(crate::edits::ExecOp::TextEdits { uri, edits }),
+                    }
+                }
+                other => pre_ops.push(other),
+            }
+        }
+        // Snapshot every pre-rename target for rollback.
+        let mut snap_paths: Vec<PathBuf> = Vec::new();
+        for op in pre_ops.iter().chain(post_ops.iter()) {
+            if let crate::edits::ExecOp::TextEdits { uri, .. } = op {
+                if let Some(p) = paths::from_file_uri(uri) {
+                    snap_paths.push(p);
+                }
+            }
+        }
+        // Post-rename targets live under new_abs now; snapshot their
+        // current (pre-move) locations explicitly via old_abs mapping.
+        if old_abs.is_file() {
+            snap_paths.push(old_abs.clone());
+        }
+        let snaps = crate::edits::snapshot_files(&snap_paths);
+        let cap = prep.def.max_file_size_bytes;
+        let mut executed: Vec<crate::edits::ExecutedChange> = Vec::new();
+        if let Err(e) = crate::edits::apply_ops(&pre_ops, cap, &mut executed) {
+            crate::edits::restore_files(&snaps);
+            return Err(e);
+        }
+        if let Some(parent) = new_abs.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if new_abs.exists() {
+            crate::edits::restore_files(&snaps);
+            return Err(LspError::protocol(format!("rename target already exists: {}", new_abs.display())));
+        }
+        if let Err(e) = std::fs::rename(&old_abs, &new_abs) {
+            crate::edits::restore_files(&snaps);
+            return Err(LspError::io(format!("rename {} -> {}: {e}", old_abs.display(), new_abs.display())));
+        }
+        if let Err(e) = crate::edits::apply_ops(&post_ops, cap, &mut executed) {
+            let _ = std::fs::rename(&new_abs, &old_abs);
+            crate::edits::restore_files(&snaps);
+            return Err(e);
+        }
+        executed.push(crate::edits::ExecutedChange { kind: "rename", uri: new_uri.clone(), old_uri: Some(old_uri.clone()) });
+        // didRename notifications (best effort).
+        for (_sid, c) in &candidates {
+            let _ = c.notify("workspace/didRenameFiles", json!({"files": [{"oldUri": old_uri, "newUri": new_uri}]})).await;
+        }
+        self.resync_executed(&executed).await;
+        if let Ok(p2) = self.manager.prepare_file(&new_abs).await {
+            let _ = self.manager.sync_prepared(&p2, false).await;
+        }
+        self.manager.note_request(&server_key(&prep.def.id, &prep.root)).await;
+        let preview = crate::edits::format_workspace_edit(&coalesced, &prep.root);
+        let mut text = format!("Renamed {} -> {}\n", old_abs.display(), new_abs.display());
+        if executed.len() > 1 {
+            text.push_str(&format!("\n{preview}"));
+        }
+        let executed_json: Vec<Value> = executed.iter().map(|e| json!({"kind": e.kind, "uri": e.uri, "oldUri": e.old_uri})).collect();
+        Ok(json!({
+            "text": text.trim_end().to_string(),
+            "details": {
+                "ok": true, "kind": "renameFile", "serverId": prep.def.id, "rootDir": prep.root.to_string_lossy(),
+                "oldPath": old_abs.to_string_lossy(), "newPath": new_abs.to_string_lossy(),
+                "applied": true, "changes": executed_json,
+            }
+        }))
+    }
+
+    async fn raw_request(&self, params: &Value) -> LspResult<Value> {
+        let method = params.get("method").and_then(|v| v.as_str())
+            .ok_or_else(|| LspError::protocol("missing 'method'"))?.to_string();
+        if method.starts_with("$/") || method == "shutdown" || method == "exit" || method == "initialize" || method == "initialized" {
+            return Err(LspError::protocol(format!("method '{method}' is not allowed via the raw request tool")));
+        }
+        let timeout_ms = params.get("timeoutMs").and_then(|v| v.as_u64()).map(|n| n.clamp(1_000, 120_000)).unwrap_or(30_000);
+        let mut req_params = params.get("params").cloned().unwrap_or(json!({}));
+        let explicit_server = params.get("serverId").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let (client, server_id) = if let Some(fp) = params.get("filePath").or_else(|| params.get("file")).and_then(|v| v.as_str()) {
+            let file = abs_file(&self.manager.cwd, Path::new(fp));
+            let prep = self.manager.prepare_file(&file).await?;
+            if let Some(want) = &explicit_server {
+                if want != &prep.def.id {
+                    return Err(LspError::unsupported(format!("raw request serverId '{}' does not match file server '{}'; omit filePath to target a server directly", want, prep.def.id)));
+                }
+            }
+            self.manager.sync_prepared(&prep, false).await?;
+            if method.starts_with("textDocument/") && req_params.get("textDocument").is_none() {
+                req_params["textDocument"] = json!({"uri": prep.uri});
+            }
+            if req_params.get("position").is_none() {
+                if let (Some(l), Some(c)) = (params.get("line").and_then(|v| v.as_u64()), params.get("character").and_then(|v| v.as_u64())) {
+                    req_params["position"] = json!({"line": l, "character": c});
+                }
+            }
+            (prep.client.clone(), prep.def.id.clone())
+        } else if let Some(sid) = explicit_server {
+            let cfg = self.manager.effective_config();
+            let def = cfg.servers.get(&sid).cloned()
+                .ok_or_else(|| LspError::new("NOT_FOUND", format!("unknown server '{sid}'")))?;
+            let root = params.get("root").and_then(|v| v.as_str()).map(|r| abs_file(&self.manager.cwd, Path::new(r)))
+                .unwrap_or_else(|| paths::canonical(&self.manager.cwd));
+            let c = self.manager.ensure_client(&def, &root, None).await?;
+            (c, sid)
+        } else {
+            return Err(LspError::protocol("raw request needs filePath (with optional serverId) or serverId (+ optional root)"));
+        };
+        let result = client.request(&method, req_params, timeout_ms).await?;
+        let pretty = serde_json::to_string_pretty(&result).unwrap_or_default();
+        let truncated: String = pretty.chars().take(8000).collect();
+        let mut text = format!("{method} via {server_id}:\n{truncated}");
+        if pretty.chars().count() > 8000 {
+            text.push_str("\n(truncated to 8000 chars)");
+        }
+        Ok(json!({
+            "text": text,
+            "details": {"ok": true, "kind": "rawRequest", "method": method, "serverId": server_id, "result": result},
+        }))
+    }
+
+    async fn capabilities_tool(&self, params: &Value) -> LspResult<Value> {
+        let (client, server_id) = if let Some(fp) = params.get("filePath").or_else(|| params.get("file")).and_then(|v| v.as_str()) {
+            let file = abs_file(&self.manager.cwd, Path::new(fp));
+            let prep = self.manager.prepare_file(&file).await?;
+            (prep.client.clone(), prep.def.id.clone())
+        } else if let Some(sid) = params.get("serverId").and_then(|v| v.as_str()) {
+            let root = params.get("root").and_then(|v| v.as_str()).map(|r| abs_file(&self.manager.cwd, Path::new(r)))
+                .unwrap_or_else(|| paths::canonical(&self.manager.cwd));
+            match self.manager.client_for(sid, &root).await {
+                Some(c) => (c, sid.to_string()),
+                None => return Err(LspError::server_not_ready(format!("server '{sid}' is not running; capabilities are only available for a live server (call an LSP tool first)"))),
+            }
+        } else {
+            return Err(LspError::protocol("capabilities needs filePath or serverId"));
+        };
+        let server_caps = client.caps();
+        let keys: Vec<String> = server_caps.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+        let text = format!(
+            "{server_id} capabilities ({} top-level): {}",
+            keys.len(), keys.join(", ")
+        );
+        Ok(json!({
+            "text": text,
+            "details": {
+                "ok": true, "kind": "capabilities", "serverId": server_id,
+                "serverInfo": client.server_info(),
+                "serverCapabilities": server_caps,
+                "clientCapabilities": client.client_capabilities(),
+            }
+        }))
     }
 
     async fn document_symbols(&self, params: &Value) -> LspResult<Value> {
@@ -1349,6 +2110,14 @@ async fn write_line(stdout: &Arc<Mutex<tokio::io::Stdout>>, v: &Value) {
     let _ = g.flush().await;
 }
 
+#[cfg(unix)]
+async fn write_line_socket(w: &mut tokio::net::unix::OwnedWriteHalf, v: &Value) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let line = format!("{v}\n");
+    w.write_all(line.as_bytes()).await?;
+    w.flush().await
+}
+
 fn file_param(params: &Value) -> LspResult<PathBuf> {
     let f = params.get("file").or_else(|| params.get("filePath")).or_else(|| params.get("path"))
         .and_then(|v| v.as_str())
@@ -1370,6 +2139,57 @@ fn file_pos_params(params: &Value) -> LspResult<(PathBuf, u64, u64)> {
         )
     };
     Ok((file, line, character))
+}
+
+fn pos_params(uri: &str, line: u64, character: u64) -> Value {
+    json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}})
+}
+
+fn normalize_pull_diag(mut v: Value) -> Option<Value> {
+    let o = v.as_object_mut()?;
+    if o.get("range").is_none() || o.get("message").is_none() {
+        return None;
+    }
+    o.entry("severity".to_string()).or_insert(json!(1));
+    Some(v)
+}
+
+fn diag_same(a: &Value, b: &Value) -> bool {
+    a.get("range") == b.get("range") && a.get("message") == b.get("message") && a.get("severity") == b.get("severity")
+}
+
+/// Parse `cargo check --message-format=json` output into capped error lines.
+fn parse_cargo_messages(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v.get("reason").and_then(|r| r.as_str()) != Some("compiler-message") {
+            continue;
+        }
+        let Some(msg) = v.get("message") else { continue };
+        if msg.get("level").and_then(|l| l.as_str()) != Some("error") {
+            continue;
+        }
+        let rendered = msg.get("rendered").and_then(|r| r.as_str()).unwrap_or("");
+        let first = rendered.lines().next().unwrap_or("").trim();
+        let loc = msg.get("spans").and_then(|s| s.as_array()).and_then(|a| a.first()).map(|sp| {
+            format!("{}:{}:{}",
+                sp.get("file_name").and_then(|f| f.as_str()).unwrap_or(""),
+                sp.get("line_start").and_then(|n| n.as_u64()).unwrap_or(0),
+                sp.get("column_start").and_then(|n| n.as_u64()).unwrap_or(0))
+        });
+        let line_text = match loc {
+            Some(loc) if !loc.starts_with(':') => format!("{loc} - {first}"),
+            _ => first.to_string(),
+        };
+        if !line_text.is_empty() {
+            out.push(line_text);
+        }
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    out
 }
 
 fn abs_file(cwd: &Path, f: &Path) -> PathBuf {

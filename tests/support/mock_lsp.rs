@@ -119,6 +119,7 @@ fn main() {
     let mut docs: HashMap<String, String> = HashMap::new();
     let mut initialized = false;
     let mut got_shutdown = false;
+    let mut last_codeaction_uri = String::new();
     let crash_after_init = std::env::var("MOCK_LSP_CRASH_AFTER_INIT").map(|v| v == "1").unwrap_or(false);
     let publish_delay: u64 = std::env::var("MOCK_LSP_PUBLISH_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     // Cold-start simulation: first N workspace/symbol (resp. navigation)
@@ -162,7 +163,11 @@ fn main() {
                             "referencesProvider": true,
                             "implementationProvider": true,
                             "documentSymbolProvider": true,
-                            "workspaceSymbolProvider": true
+                            "workspaceSymbolProvider": true,
+                            "renameProvider": {"prepareSupport": true},
+                            "codeActionProvider": {"resolveProvider": true},
+                            "fileOperationProvider": {"willRename": {}, "didRename": true},
+                            "textDocument": {"diagnostic": {}}
                         },
                         "serverInfo": {"name": "mock-lsp", "version": "0.1.0"}
                     }
@@ -241,6 +246,74 @@ fn main() {
                     "jsonrpc": "2.0",
                     "method": "textDocument/publishDiagnostics",
                     "params": {"uri": uri, "diagnostics": []}
+                }));
+            }
+
+            "textDocument/prepareRename" => {
+                write_frame(&mut stdout, &serde_json::json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}}, "placeholder": "hello"}
+                }));
+            }
+            "textDocument/rename" => {
+                let uri = params.get("textDocument").and_then(|t| t.get("uri")).and_then(|u| u.as_str()).unwrap_or("").to_string();
+                let new_name = params.get("newName").and_then(|n| n.as_str()).unwrap_or("hello");
+                write_frame(&mut stdout, &serde_json::json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {"changes": {uri: [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}}, "newText": new_name}]}}
+                }));
+            }
+            "textDocument/codeAction" => {
+                last_codeaction_uri = params.get("textDocument").and_then(|t| t.get("uri")).and_then(|u| u.as_str()).unwrap_or("").to_string();
+                if std::env::var("MOCK_LSP_APPLY_EDIT").map(|v| v == "1").unwrap_or(false) {
+                    // Server-initiated workspace/applyEdit before answering.
+                    write_frame(&mut stdout, &serde_json::json!({
+                        "jsonrpc": "2.0", "id": 9001, "method": "workspace/applyEdit",
+                        "params": {"edit": {"changes": {(last_codeaction_uri.clone()): [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "srv\n"}]}}}
+                    }));
+                }
+                write_frame(&mut stdout, &serde_json::json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": [
+                        {"title": "Fix mock", "kind": "quickfix", "data": {"fix": 1}},
+                        {"title": "Run mock command", "command": {"title": "Mock command", "command": "mock.doIt", "arguments": [{"note": "x"}]}}
+                    ]
+                }));
+            }
+            "codeAction/resolve" => {
+                write_frame(&mut stdout, &serde_json::json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {"title": "Fix mock", "kind": "quickfix", "edit": {"changes": {(last_codeaction_uri.clone()): [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "fixed\n"}]}}}
+                }));
+            }
+            "workspace/executeCommand" => {
+                write_frame(&mut stdout, &serde_json::json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {"changes": {(last_codeaction_uri.clone()): [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "cmd\n"}]}}
+                }));
+            }
+            "textDocument/diagnostic" => {
+                let items = if std::env::var("MOCK_LSP_PULL").map(|v| v == "1").unwrap_or(false) {
+                    serde_json::json!([{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "severity": 2, "message": "mock pull warning", "source": "mock"}])
+                } else {
+                    serde_json::json!([])
+                };
+                write_frame(&mut stdout, &serde_json::json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {"kind": "full", "items": items}
+                }));
+            }
+            "workspace/willRenameFiles" => {
+                if let Ok(path) = std::env::var("MOCK_LSP_LOG") {
+                    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&path) {
+                        let _ = writeln!(f, "{} willRenameFiles", std::process::id());
+                    }
+                }
+                let old_uri = params.get("files").and_then(|f| f.as_array()).and_then(|a| a.first())
+                    .and_then(|f| f.get("oldUri")).and_then(|u| u.as_str()).unwrap_or("").to_string();
+                write_frame(&mut stdout, &serde_json::json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {"changes": {old_uri: [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "renamed\n"}]}}
                 }));
             }
             "textDocument/hover" | "textDocument/definition" | "textDocument/references" | "textDocument/implementation" => {
