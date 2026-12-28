@@ -848,3 +848,57 @@ fn workspace_checker_runs_in_background_not_blocking() {
     let _ = std::fs::remove_dir_all(&base);
     let _ = std::fs::remove_dir_all(&fakebase);
 }
+
+#[test]
+fn real_rust_analyzer_survives_initialize() {
+    // Regression: strict servers (rust-analyzer) reject InitializeParams
+    // whose `codeAction.isPreferredSupport` is an array (spec: boolean)
+    // and exit immediately with CRASHED. Skipped when RA is unavailable.
+    let ra_ok = Command::new("rust-analyzer")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ra_ok {
+        eprintln!("skip: rust-analyzer not on PATH");
+        return;
+    }
+    let base = unique_dir("realra");
+    let agent = base.join("agent");
+    let project = base.join("project");
+    std::fs::create_dir_all(agent.join("lsp")).unwrap();
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(agent.join("lsp.json"), r#"{"installMode":"off"}"#).unwrap();
+    std::fs::write(project.join("Cargo.toml"), "[package]\nname=\"x\"\nedition=\"2021\"\n").unwrap();
+    let main_rs = project.join("src/main.rs");
+    std::fs::write(&main_rs, "fn main() { let _x: u32 = \"s\"; }\n").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi-lsp-core"))
+        .arg("serve")
+        .current_dir(&project)
+        .env("PI_AGENT_DIR", &agent)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn daemon");
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if let Ok(l) = line {
+                if tx.send(l).is_err() { break; }
+            }
+        }
+    });
+    let mut d = Daemon { child, stdin, lines: rx, next_id: 0 };
+    let r = d.call("checkDiagnostics", json!({"file": main_rs.to_string_lossy(), "waitMs": 8000}))
+        .expect("real rust-analyzer must survive initialize (no CRASHED)");
+    let text = r["text"].as_str().unwrap_or("");
+    assert!(text.contains("expected u32") || text.contains("E0308"), "RA diagnostic present: {text}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}

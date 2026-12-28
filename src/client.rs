@@ -538,7 +538,7 @@ pub async fn spawn_client(spec: SpawnSpec, diagnostics: Arc<DiagnosticsStore>) -
                 "definition": {"linkSupport": true, "dynamicRegistration": true},
                 "implementation": {"linkSupport": true, "dynamicRegistration": true},
                 "rename": {"dynamicRegistration": true, "prepareSupport": true},
-                "codeAction": {"dynamicRegistration": true, "isPreferredSupport": ["quickfix", "refactor", "source.organizeImports"], "dataSupport": true, "resolveSupport": {"properties": ["edit", "command", "title"]}},
+                "codeAction": {"dynamicRegistration": true, "isPreferredSupport": true, "dataSupport": true, "resolveSupport": {"properties": ["edit", "command", "title"]}},
                 "hover": {"contentFormat": ["markdown", "plaintext"]},
                 "references": {"dynamicRegistration": true},
                 "general": {"positionEncodings": ["utf-16"]}
