@@ -794,3 +794,57 @@ fn raw_request_and_capabilities_with_mock() {
     d.shutdown();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+
+#[test]
+fn workspace_checker_runs_in_background_not_blocking() {
+    // Fake `cargo` (checker for rust-analyzer) that takes ~3s and emits one
+    // compiler-message. PATH is fixed at daemon spawn, so pre-create the dir.
+    let fakebase = unique_dir("wscheckbin");
+    let fakebin = fakebase.join("fakebin");
+    std::fs::create_dir_all(&fakebin).unwrap();
+    let count_file = fakebase.join("cargo-count.txt");
+    let script = format!(
+        "#!/bin/sh\necho run >> {}\nsleep 3\necho '{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"error\",\"rendered\":\"error: fake workspace error\",\"spans\":[]}}}}'\n",
+        count_file.to_string_lossy()
+    );
+    let cargo = fakebin.join("cargo");
+    std::fs::write(&cargo, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (mut d, base, project, _log) = mock_daemon(
+        "wscheck",
+        vec![],
+        vec![("PATH".into(), format!("{}:/usr/bin:/bin", fakebin.to_string_lossy()))],
+    );
+    let main_rs = project.join("src/main.rs");
+    std::fs::write(&main_rs, "// TODO fix this\nfn hello() {}\n").unwrap();
+
+    // First check: publish diagnostics return fast; the slow checker must
+    // NOT block (regression: it once blocked for up to 65s).
+    let t = Instant::now();
+    let r = d.call("checkDiagnostics", json!({"file": main_rs.to_string_lossy(), "waitMs": 800})).expect("check#1");
+    let elapsed = t.elapsed();
+    assert!(elapsed < Duration::from_secs(8), "check#1 blocked on checker: {elapsed:?}");
+    assert!(r["text"].as_str().unwrap_or("").contains("mock todo"), "{r}");
+
+    // Immediate second check: still fast, checker deduped (one run only).
+    let t = Instant::now();
+    let r = d.call("checkDiagnostics", json!({"file": main_rs.to_string_lossy(), "waitMs": 800})).expect("check#2");
+    assert!(t.elapsed() < Duration::from_secs(8), "check#2 blocked: {:?}", t.elapsed());
+    assert!(r["text"].as_str().unwrap_or("").contains("mock todo"), "{r}");
+
+    // After the background run finishes, its result is appended from cache.
+    std::thread::sleep(Duration::from_secs(4));
+    let runs = std::fs::read_to_string(&count_file).unwrap_or_default();
+    assert_eq!(runs.lines().filter(|l| *l == "run").count(), 1, "checker must run exactly once: {runs:?}");
+    let r = d.call("checkDiagnostics", json!({"file": main_rs.to_string_lossy(), "waitMs": 800})).expect("check#3");
+    let text = r["text"].as_str().unwrap_or("");
+    assert!(text.contains("fake workspace error"), "cached workspace lines appended: {text}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&fakebase);
+}

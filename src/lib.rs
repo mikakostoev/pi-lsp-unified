@@ -16,7 +16,10 @@ pub mod trust;
 pub use error::{LspError, LspResult};
 
 pub fn log_enabled() -> bool {
-    matches!(std::env::var("PI_LSP_LOG").as_deref(), Ok("debug") | Ok("info"))
+    match std::env::var("PI_LSP_LOG") {
+        Ok(v) => !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no")),
+        Err(_) => false,
+    }
 }
 pub fn log(msg: &str) {
     if log_enabled() {

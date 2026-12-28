@@ -173,7 +173,7 @@ Global: `~/.pi/agent/lsp.json` · Project: `<root>/.pi/lsp.json` (requires trust
 }
 ```
 
-`diagnostics.workspaceCheck` additionally runs the real toolchain checker (`cargo check`, `tsc --noEmit`, `go vet`, pyright) when a file has diagnostics, and appends a capped workspace error list. Pull diagnostics (`textDocument/diagnostic`) are merged when the server supports them, and a polling watcher re-syncs files changed on disk behind the agent's back.
+`diagnostics.workspaceCheck` additionally runs the real toolchain checker (`cargo check`, `tsc --noEmit`, `go vet`, pyright) **in the background** when a file has diagnostics (deduped per server+root, cached 45s), and appends the capped workspace error list to subsequent checks — a slow full-project check can never block the ~3s-budgeted diagnostics call. Pull diagnostics share the same time budget. Pull diagnostics (`textDocument/diagnostic`) are merged when the server supports them, and a polling watcher re-syncs files changed on disk behind the agent's back.
 
 Per-server fields: `bin`, `args`, `extensions`, `rootMarkers`, `env`, `cwd`, `settings`, `initializationOptions`, `enabled`, `lazy`, `include`/`exclude` globs, `startupTimeoutMs`, `diagnosticsWaitMs`, `maxFileSizeBytes`, `languageIdByExtension`. Template placeholders `{root}`, `{workspace}`, `{file}`, `{dir}`, `{relFile}`, `{installBin}`, `{installDir}`, `{pid}` are supported in `bin`/`args`/`cwd`. `isLinter: true` marks a linter server (routed after primaries); `disabled: true` is accepted as an alias for `enabled: false`. Dangerous env keys (`PATH`, `LD_*`, `JAVA_TOOL_OPTIONS`, …) are filtered.
 

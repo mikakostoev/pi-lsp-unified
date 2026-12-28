@@ -16,6 +16,7 @@ use crate::manager::{server_key, Manager, PreparedFile};
 use crate::paths;
 use crate::trust::TrustStore;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -77,8 +78,13 @@ pub struct Daemon {
     pub cache: Arc<ResultCache>,
     /// Polling watcher registry: uri -> (path, mtime_ms, len). Only files
     /// already open in a running server are tracked.
-    watch: Arc<std::sync::Mutex<std::collections::HashMap<String, (PathBuf, i64, u64)>>>,
+    watch: Arc<std::sync::Mutex<HashMap<String, (PathBuf, i64, u64)>>>,
     watch_started: std::sync::atomic::AtomicBool,
+    /// Background workspace-checker results: (server, root) -> (finished_at, lines).
+    /// Checkers run detached with per-key dedup so a slow `tsc`/`cargo check`
+    /// can never block checkDiagnostics (whose caller budgets ~3s total).
+    check_cache: Arc<std::sync::Mutex<HashMap<(String, PathBuf), (Instant, Vec<String>)>>>,
+    check_inflight: Arc<std::sync::Mutex<HashSet<(String, PathBuf)>>>,
 }
 
 impl Daemon {
@@ -96,8 +102,10 @@ impl Daemon {
             manager,
             trust,
             cache,
-            watch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            watch: Arc::new(std::sync::Mutex::new(HashMap::new())),
             watch_started: std::sync::atomic::AtomicBool::new(false),
+            check_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            check_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
     }
 
@@ -147,6 +155,10 @@ impl Daemon {
                 }
             };
             let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+            let sock_id = {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::metadata(&p).map(|m| (m.dev(), m.ino())).ok()
+            };
             crate::log(&format!("socket daemon listening on {path} (linger {linger_ms}ms)"));
             let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let last_activity = Arc::new(std::sync::Mutex::new(Instant::now()));
@@ -185,7 +197,15 @@ impl Daemon {
                 }
             }
             self.manager.stop_all().await;
-            let _ = std::fs::remove_file(&p);
+            // Only unlink if the socket file is still ours (a successor
+            // daemon may have re-bound the same path in the meantime).
+            let still_ours = sock_id.is_some() && {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::metadata(&p).map(|m| Some((m.dev(), m.ino()))).ok().flatten() == sock_id
+            };
+            if still_ours {
+                let _ = std::fs::remove_file(&p);
+            }
         }
         #[cfg(not(unix))]
         {
@@ -823,7 +843,7 @@ impl Daemon {
     /// Merge server-side effects into a fresh diagnostics answer: re-sync
     /// documents the server edited via workspace/applyEdit, and merge
     /// pull-diagnostics (textDocument/diagnostic) when supported.
-    async fn enrich_diagnostics(&self, prep: &PreparedFile, file: &Path, mut items: Vec<Value>) -> Vec<Value> {
+    async fn enrich_diagnostics(&self, prep: &PreparedFile, file: &Path, mut items: Vec<Value>, started: Instant) -> Vec<Value> {
         for ex in self.manager.drain_apply_log(&prep.root) {
             if let Some(p) = paths::from_file_uri(&ex.uri) {
                 if p != *file {
@@ -833,20 +853,26 @@ impl Daemon {
                 }
             }
         }
-        for it in self.pull_diagnostics(prep).await {
-            if !items.iter().any(|o| diag_same(o, &it)) {
-                items.push(it);
+        // Pull diagnostics share the caller's overall ~3s budget with the
+        // publish wait that already happened: only ask when time remains.
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let pull_timeout_ms = if elapsed_ms > 2000 { 0 } else { (2500 - elapsed_ms).min(10_000) };
+        if pull_timeout_ms >= 300 {
+            for it in self.pull_diagnostics(prep, pull_timeout_ms).await {
+                if !items.iter().any(|o| diag_same(o, &it)) {
+                    items.push(it);
+                }
             }
         }
         items
     }
 
-    async fn pull_diagnostics(&self, prep: &PreparedFile) -> Vec<Value> {
+    async fn pull_diagnostics(&self, prep: &PreparedFile, timeout_ms: u64) -> Vec<Value> {
         let caps = prep.client.caps();
         if caps.get("textDocument").and_then(|t| t.get("diagnostic")).is_none() {
             return Vec::new();
         }
-        match prep.client.request("textDocument/diagnostic", json!({"textDocument": {"uri": prep.uri}}), 10_000).await {
+        match prep.client.request("textDocument/diagnostic", json!({"textDocument": {"uri": prep.uri}}), timeout_ms).await {
             Ok(resp) => resp.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default()
                 .into_iter().filter_map(normalize_pull_diag).collect(),
             Err(e) => {
@@ -856,22 +882,53 @@ impl Daemon {
         }
     }
 
+    /// Start a background workspace check unless one is already running
+    /// for this (server, root). Result lands in check_cache.
+    fn kick_workspace_checker(&self, def: crate::config::EffectiveServer, root: PathBuf) {
+        let key = (def.id.clone(), root.clone());
+        {
+            let Ok(mut g) = self.check_inflight.lock() else { return };
+            if !g.insert(key.clone()) {
+                return;
+            }
+        }
+        let cache = self.check_cache.clone();
+        let inflight = self.check_inflight.clone();
+        let manager = self.manager.clone();
+        tokio::spawn(async move {
+            let res = tokio::time::timeout(Duration::from_secs(30), Self::run_workspace_checker(&manager, &def, &root)).await;
+            let lines = match res {
+                Ok(Some(lines)) => lines,
+                _ => Vec::new(),
+            };
+            if let Ok(mut g) = cache.lock() {
+                if g.len() > 64 {
+                    g.clear();
+                }
+                g.insert(key.clone(), (Instant::now(), lines));
+            }
+            if let Ok(mut g) = inflight.lock() {
+                g.remove(&key);
+            }
+        });
+    }
+
     /// Spawn the real toolchain checker for the workspace. Returns capped
     /// human-readable error lines; None when no checker maps to the server.
-    async fn run_workspace_checker(&self, prep: &PreparedFile) -> Option<Vec<String>> {
-        let (bin, args): (PathBuf, Vec<String>) = match prep.def.id.as_str() {
+    async fn run_workspace_checker(manager: &Arc<Manager>, def: &crate::config::EffectiveServer, root: &Path) -> Option<Vec<String>> {
+        let (bin, args): (PathBuf, Vec<String>) = match def.id.as_str() {
             "rust-analyzer" => (PathBuf::from("cargo"), vec!["check".into(), "--message-format=json".into()]),
             "vtsls" | "typescript-language-server" | "typescript-native" => (PathBuf::from("npx"), vec!["tsc".into(), "--noEmit".into(), "--pretty".into(), "false".into()]),
             "gopls" => (PathBuf::from("go"), vec!["vet".into(), "./...".into()]),
             "pyright" | "basedpyright" => {
-                let (path, _) = self.manager.resolve_binary_quick(&prep.def, &prep.root)?;
+                let (path, _) = manager.resolve_binary_quick(def, root)?;
                 (path, Vec::new())
             }
             _ => return None,
         };
         let out = tokio::process::Command::new(&bin)
             .args(&args)
-            .current_dir(&prep.root)
+            .current_dir(root)
             .env_clear()
             .envs(crate::client::allowed_env())
             .kill_on_drop(true)
@@ -880,7 +937,7 @@ impl Daemon {
             .ok()?;
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        let lines: Vec<String> = match prep.def.id.as_str() {
+        let lines: Vec<String> = match def.id.as_str() {
             "rust-analyzer" => {
                 let parsed = parse_cargo_messages(&stdout);
                 if parsed.is_empty() {
@@ -899,6 +956,7 @@ impl Daemon {
     }
 
     async fn check_diagnostics(&self, params: &Value) -> LspResult<Value> {
+        let started = Instant::now();
         let file = file_param(params)?;
         let cfg = self.manager.effective_config();
         if !cfg.diagnostics.after_write_edit {
@@ -920,19 +978,29 @@ impl Daemon {
         let seq_before = self.manager.diag_seq(&prep.def.id, &prep.root, &prep.uri);
         self.manager.sync_prepared(&prep, true).await?;
         let items = self.manager.wait_for_diagnostics(&prep.def.id, &prep.root, &prep.uri, seq_before, wait_ms).await;
-        let items = self.enrich_diagnostics(&prep, &file, items).await;
+        let items = self.enrich_diagnostics(&prep, &file, items, started).await;
         let _ = server_key(&prep.def.id, &prep.root);
         self.manager.note_request(&server_key(&prep.def.id, &prep.root)).await;
         let groups = vec![(prep.def.id.clone(), crate::diagnostics::with_uri(items.clone(), &prep.uri))];
         let block = format_diagnostics_block(&groups, &prep.root, cfg.diagnostics.max_items, cfg.diagnostics.show_clean, Some(&format!("{}: no diagnostics", prep.def.id)));
-        // Whole-workspace check via the real toolchain checker, only when
-        // this file already has diagnostics and the feature is enabled.
+        // Whole-workspace check via the real toolchain checker. Runs in
+        // the BACKGROUND (deduped per server+root, cached 45s): a full
+        // `tsc`/`cargo check` can take a minute, and this call must return
+        // within the shim's ~3s budget. A fresh cached result is appended;
+        // otherwise the checker is kicked and applies to the NEXT check.
         let mut workspace_note: Option<String> = None;
         if cfg.diagnostics.workspace_check && !items.is_empty() {
-            if let Ok(Some(lines)) = tokio::time::timeout(Duration::from_secs(65), self.run_workspace_checker(&prep)).await {
-                if !lines.is_empty() {
-                    workspace_note = Some(lines.join("\n"));
+            let key = (prep.def.id.clone(), prep.root.clone());
+            let cached: Option<Vec<String>> = self.check_cache.lock().ok().and_then(|g| {
+                g.get(&key).and_then(|(t, lines)| if t.elapsed() < Duration::from_secs(45) { Some(lines.clone()) } else { None })
+            });
+            match cached {
+                Some(lines) => {
+                    if !lines.is_empty() {
+                        workspace_note = Some(lines.join("\n"));
+                    }
                 }
+                None => self.kick_workspace_checker(prep.def.clone(), prep.root.clone()),
             }
         }
         let mut text = block.unwrap_or_default();
