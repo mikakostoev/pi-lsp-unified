@@ -388,3 +388,220 @@ fn check_diagnostics_on_unsupported_extension_is_empty_ok() {
     d.shutdown();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+// ---------------------------------------------------------------------------
+// codeSearch routing: semantic-by-name, text, candidates, empty vs unavailable
+// ---------------------------------------------------------------------------
+
+fn write_main_and_refs(project: &Path) -> (PathBuf, PathBuf) {
+    let main_rs = project.join("src/main.rs");
+    std::fs::write(&main_rs, "fn hello() {}\nfn main() { hello(); }\n").unwrap();
+    let refs_rs = project.join("src/refs.rs");
+    let mut refs_text = String::new();
+    for _ in 0..60 {
+        refs_text.push_str("fn call_it() { hello(); }\n");
+    }
+    std::fs::write(&refs_rs, &refs_text).unwrap();
+    (main_rs, refs_rs)
+}
+
+#[test]
+fn code_search_references_by_name_uses_lsp_once() {
+    let (mut d, base, project, _log) = mock_daemon("csrefs", vec![], vec![]);
+    let (main_rs, refs_rs) = write_main_and_refs(&project);
+    // Open both docs so the mock's workspace symbol + references can see them.
+    d.call("documentSymbols", json!({"file": main_rs.to_string_lossy()})).expect("open main");
+    d.call("documentSymbols", json!({"file": refs_rs.to_string_lossy()})).expect("open refs");
+
+    let r = d.call("codeSearch", json!({"query": "where is hello used", "file": main_rs.to_string_lossy()}))
+        .expect("code_search references by name");
+    assert_eq!(r["details"]["route"], "lsp", "{r}");
+    assert_eq!(r["details"]["resolvedMode"], "references", "{r}");
+    assert_eq!(r["details"]["lspStatus"]["state"], "ok", "{r}");
+    assert_eq!(r["details"]["fallback"]["used"], false, "{r}");
+    let total = r["details"]["total"].as_u64().unwrap_or(0);
+    assert!(total >= 60, "expected >=60 references, got {total}: {r}");
+    for it in r["details"]["items"].as_array().expect("items") {
+        assert_eq!(it["source"], "lsp:references", "no text items may be merged in: {it}");
+    }
+    // Pagination still works through lsp_more for code_search results.
+    assert_eq!(r["details"]["shown"], 25, "{r}");
+    let rid = r["details"]["resultId"].as_str().expect("resultId on multi-page").to_string();
+    let p2 = d.call("more", json!({"resultId": rid})).expect("more page 2");
+    assert_eq!(p2["details"]["page"]["start"], 26, "{p2}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn code_search_positional_anchor_skips_name_resolution() {
+    let (mut d, base, project, _log) = mock_daemon("cspos", vec![], vec![]);
+    let (main_rs, refs_rs) = write_main_and_refs(&project);
+    d.call("documentSymbols", json!({"file": main_rs.to_string_lossy()})).expect("open main");
+    d.call("documentSymbols", json!({"file": refs_rs.to_string_lossy()})).expect("open refs");
+    // 0-based daemon protocol: line 1, char 12 is `hello` in `fn main() { hello(); }`.
+    let r = d.call("codeSearch", json!({"query": "hello", "mode": "references", "file": main_rs.to_string_lossy(), "line": 1, "character": 12}))
+        .expect("positional code_search");
+    assert_eq!(r["details"]["route"], "lsp", "{r}");
+    assert_eq!(r["details"]["lspStatus"]["state"], "ok", "{r}");
+    assert!(r["details"]["total"].as_u64().unwrap_or(0) >= 60, "{r}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn code_search_definition_by_name() {
+    let (mut d, base, project, _log) = mock_daemon("csdef", vec![], vec![]);
+    let main_rs = project.join("src/main.rs");
+    std::fs::write(&main_rs, "fn hello() {}\nfn main() { hello(); }\n").unwrap();
+    d.call("documentSymbols", json!({"file": main_rs.to_string_lossy()})).expect("open main");
+
+    // Bare name (auto) defaults to definition.
+    let r = d.call("codeSearch", json!({"query": "hello", "file": main_rs.to_string_lossy()}))
+        .expect("definition by name");
+    assert_eq!(r["details"]["route"], "lsp", "{r}");
+    assert_eq!(r["details"]["resolvedMode"], "definition", "{r}");
+    assert_eq!(r["details"]["total"], 1, "{r}");
+    assert_eq!(r["details"]["items"][0]["source"], "lsp:definition", "{r}");
+    assert!(r["text"].as_str().unwrap_or("").contains("main.rs"), "{r}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn code_search_text_route_starts_no_server() {
+    let (mut d, base, project, log) = mock_daemon("cstext", vec![], vec![]);
+    let f = project.join("src/main.rs");
+    std::fs::write(&f, "// TODO fix this parser\nfn main() {}\n").unwrap();
+    let r = d.call("codeSearch", json!({"query": "TODO fix this"}))
+        .expect("text route");
+    assert_eq!(r["details"]["route"], "text", "{r}");
+    assert_eq!(r["details"]["lspStatus"]["state"], "not_applicable", "{r}");
+    assert!(r["text"].as_str().unwrap_or("").contains("TODO fix this parser"), "{r}");
+    let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(!log_text.contains("initialize"), "text route must not start a server:\n{log_text}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn code_search_ambiguous_name_returns_candidates_not_a_guess() {
+    let (mut d, base, project, _log) = mock_daemon("csamb", vec![], vec![]);
+    let main_rs = project.join("src/main.rs");
+    let other_rs = project.join("src/other.rs");
+    std::fs::write(&main_rs, "fn hello() {}\nfn main() { hello(); }\n").unwrap();
+    std::fs::write(&other_rs, "fn hello() {}\nfn run() { hello(); }\n").unwrap();
+    d.call("documentSymbols", json!({"file": main_rs.to_string_lossy()})).expect("open main");
+    d.call("documentSymbols", json!({"file": other_rs.to_string_lossy()})).expect("open other");
+
+    let r = d.call("codeSearch", json!({"query": "hello", "mode": "references", "file": main_rs.to_string_lossy()}))
+        .expect("ambiguous code_search");
+    assert_eq!(r["details"]["route"], "lsp", "{r}");
+    assert_eq!(r["details"]["lspStatus"]["state"], "ambiguous", "{r}");
+    assert_eq!(r["details"]["ambiguous"], true, "{r}");
+    assert_eq!(r["details"]["candidates"], 2, "{r}");
+    assert_eq!(r["details"]["fallback"]["used"], false, "{r}");
+    let items = r["details"]["items"].as_array().expect("candidate items");
+    assert_eq!(items.len(), 2, "{r}");
+    for it in items {
+        assert_eq!(it["source"], "lsp:workspaceSymbol", "{it}");
+    }
+    let text = r["text"].as_str().unwrap_or("");
+    assert!(text.contains("ambiguous"), "must say ambiguous: {text}");
+    assert!(text.contains("filePath + line + column"), "must tell caller how to disambiguate: {text}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn code_search_empty_lsp_result_has_no_text_fallback() {
+    let (mut d, base, project, _log) = mock_daemon("csempty", vec![], vec![]);
+    let main_rs = project.join("src/main.rs");
+    std::fs::write(&main_rs, "fn hello() {}\nfn main() { hello(); }\n").unwrap();
+    d.call("documentSymbols", json!({"file": main_rs.to_string_lossy()})).expect("open main");
+
+    let r = d.call("codeSearch", json!({"query": "noSuchSymbolXYZ", "mode": "references", "file": main_rs.to_string_lossy()}))
+        .expect("empty LSP must be a successful empty answer");
+    assert_eq!(r["details"]["route"], "lsp", "{r}");
+    assert_eq!(r["details"]["lspStatus"]["state"], "empty", "{r}");
+    assert!(r["details"]["lspStatus"].get("code").is_none(), "empty must not carry an error code: {r}");
+    assert_eq!(r["details"]["fallback"]["used"], false, "{r}");
+    assert_eq!(r["details"]["total"], 0, "{r}");
+    assert_eq!(r["details"]["items"].as_array().map(|a| a.len()), Some(0), "{r}");
+    let text = r["text"].as_str().unwrap_or("");
+    assert!(text.contains("empty result from LSP"), "{text}");
+    assert!(!text.contains("[fallback:"), "no fallback header allowed on empty: {text}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn code_search_implementations_route() {
+    let (mut d, base, project, _log) = mock_daemon("csimpl", vec![], vec![]);
+    let main_rs = project.join("src/main.rs");
+    std::fs::write(&main_rs, "fn hello() {}\n").unwrap();
+    d.call("documentSymbols", json!({"file": main_rs.to_string_lossy()})).expect("open main");
+
+    let r = d.call("codeSearch", json!({"query": "hello", "mode": "implementations", "file": main_rs.to_string_lossy()}))
+        .expect("implementations by name");
+    assert_eq!(r["details"]["route"], "lsp", "{r}");
+    assert_eq!(r["details"]["resolvedMode"], "implementations", "{r}");
+    assert!(r["details"]["total"].as_u64().unwrap_or(0) >= 1, "{r}");
+
+    // Standalone positional tool parity.
+    let direct = d.call("implementation", json!({"file": main_rs.to_string_lossy(), "line": 0, "character": 4}))
+        .expect("positional implementation");
+    assert_eq!(direct["details"]["total"], 1, "{direct}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn code_search_unavailable_lsp_falls_back_to_labeled_text() {
+    // Daemon whose rust server binary does not exist (installMode off):
+    // semantic request must degrade to labeled whole-word text matches.
+    let base = unique_dir("csunavail");
+    let agent = base.join("agent");
+    let project = base.join("project");
+    std::fs::create_dir_all(agent.join("lsp")).unwrap();
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("Cargo.toml"), "").unwrap();
+    let cfg = json!({
+        "installMode": "off",
+        "servers": {"rust-analyzer": {"bin": "/nonexistent/definitely-missing-lsp-binary-xyz", "args": []}}
+    });
+    std::fs::write(agent.join("lsp.json"), serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+    let f = project.join("src/a.rs");
+    std::fs::write(&f, "fn hello() {}\nfn main() { hello(); }\nlet helloWorld = 1;\n").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi-lsp-core"))
+        .arg("serve").current_dir(&project)
+        .env("PI_AGENT_DIR", &agent)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
+        .spawn().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if let Ok(l) = line {
+                if tx.send(l).is_err() { break; }
+            }
+        }
+    });
+    let mut d = Daemon { child, stdin, lines: rx, next_id: 0 };
+
+    let r = d.call("codeSearch", json!({"query": "hello", "mode": "references", "file": f.to_string_lossy()}))
+        .expect("unavailable LSP must fall back, not error");
+    assert_eq!(r["details"]["route"], "fallback_text", "{r}");
+    assert_eq!(r["details"]["lspStatus"]["state"], "unavailable", "{r}");
+    assert_eq!(r["details"]["lspStatus"]["code"], "NOT_INSTALLED", "{r}");
+    assert_eq!(r["details"]["fallback"]["reason"], "NOT_INSTALLED", "{r}");
+    for it in r["details"]["items"].as_array().expect("items") {
+        assert_eq!(it["source"], "text", "fallback items are text-sourced: {it}");
+    }
+    assert!(r["details"]["total"].as_u64().unwrap_or(0) >= 2, "whole-word text hits expected: {r}");
+    assert!(r["text"].as_str().unwrap_or("").contains("NOT_INSTALLED"), "{r}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}

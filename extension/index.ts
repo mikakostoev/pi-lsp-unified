@@ -396,13 +396,14 @@ export default function (pi: ExtensionAPI) {
 		description: string,
 		method: string,
 		extraSchema: Record<string, unknown> = {},
+		guideline?: string,
 	) {
 		pi.registerTool({
 			name,
 			label,
 			description,
 			promptSnippet: description,
-			promptGuidelines: [`Use ${name} to ${description.toLowerCase()}`],
+			promptGuidelines: [guideline ?? `Use ${name} to ${description.toLowerCase()}`],
 			parameters: Type.Object({ ...posSchema, ...extraSchema }),
 			async execute(_id: string, params: any, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: ExtensionContext) {
 				const d = requireDaemon();
@@ -427,7 +428,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "lsp_diagnostics",
 		label: "LSP Diagnostics",
-		description: "Get recorded errors and warnings for a file from its language server (does not start a new server)",
+		description: "Read RECORDED diagnostics (errors/warnings) for a file. Requires filePath. Starts no server; diagnostics are auto-appended after write/edit.",
 		promptSnippet: "Get LSP diagnostics (errors/warnings) for a file",
 		promptGuidelines: ["Use lsp_diagnostics to check a file for errors after edits"],
 		parameters: Type.Object({ filePath: Type.String() }),
@@ -436,20 +437,43 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	registerPositional("lsp_hover", "LSP Hover", "Get type, signature and documentation for the symbol at a position", "hover");
-	registerPositional("lsp_definition", "LSP Definition", "Find the definition of the symbol at a position", "definition");
+	registerPositional(
+		"lsp_hover",
+		"LSP Hover",
+		"Type, signature and docs for the symbol AT a position. Requires filePath+line+column (1-based). Not for finding definitions/usages by name — use code_search.",
+		"hover",
+		{},
+		"Use lsp_hover only at a known file+line+column when you need that symbol's type/signature/docs",
+	);
+	registerPositional(
+		"lsp_definition",
+		"LSP Definition",
+		"Definition of the symbol AT a position. Requires filePath+line+column (1-based). To find a definition by name with no position, use code_search with mode=definition.",
+		"definition",
+		{},
+		"Use lsp_definition at a known position; to find a definition by name use code_search mode=definition",
+	);
 	registerPositional(
 		"lsp_references",
 		"LSP References",
-		"Find all usages of the symbol at a position",
+		"All semantic usages of the symbol AT a position. Requires filePath+line+column (1-based); optional includeDeclaration. By name (no position), use code_search with mode=references, not grep.",
 		"references",
 		{ includeDeclaration: Type.Optional(Type.Boolean({ description: "Include the declaration itself (default false)" })) },
+		"Use lsp_references at a known position for semantic usages; by name use code_search mode=references, not grep",
+	);
+	registerPositional(
+		"lsp_implementation",
+		"LSP Implementation",
+		"Implementations of the interface/trait AT a position. Requires filePath+line+column (1-based). By name, use code_search with mode=implementations.",
+		"implementation",
+		{},
+		"Use lsp_implementation at a known position for implementations; by name use code_search mode=implementations",
 	);
 
 	pi.registerTool({
 		name: "lsp_document_symbols",
 		label: "LSP Document Symbols",
-		description: "List the structure of a file: classes, methods, functions, variables",
+		description: "List symbols defined in ONE file (classes, methods, functions, variables). Requires filePath. Not a project search — use code_search or lsp_workspace_symbols.",
 		promptSnippet: "List symbols (functions/classes/methods) in a file",
 		promptGuidelines: ["Use lsp_document_symbols to understand a file's structure before reading it fully"],
 		parameters: Type.Object({ filePath: Type.String() }),
@@ -467,9 +491,9 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "lsp_workspace_symbols",
 		label: "LSP Workspace Symbols",
-		description: "Search symbols across the whole project by name",
+		description: "Find symbols by name across RUNNING language servers; returns their locations. Requires query; optional serverId starts that server. For usages/callers of a symbol use code_search, not this.",
 		promptSnippet: "Search for symbols across the workspace",
-		promptGuidelines: ["Use lsp_workspace_symbols to find where something is defined in the project"],
+		promptGuidelines: ["Use lsp_workspace_symbols to locate symbols by name on running servers; for callers/usages use code_search"],
 		parameters: Type.Object({
 			query: Type.String(),
 			serverId: Type.Optional(Type.String({ description: "Start this server if not running (e.g. typescript)" })),
@@ -488,12 +512,60 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "lsp_more",
 		label: "LSP More",
-		description: "Fetch the next page of a paginated LSP result using its resultId",
+		description: "Fetch the next page of a paginated lsp_* or code_search result. Requires resultId from that result's details.",
 		promptSnippet: "Get the next page of paginated LSP results",
-		promptGuidelines: ["Use lsp_more with the resultId from a previous lsp_* result to see more results"],
+		promptGuidelines: ["Use lsp_more with the resultId from a previous lsp_* or code_search result to see more results"],
 		parameters: Type.Object({ resultId: Type.String() }),
 		async execute(_id: string, params: any, signal?: AbortSignal) {
 			return toolResult(await requireDaemon().call("more", { resultId: params.resultId }, 35_000, signal));
+		},
+	});
+
+	pi.registerTool({
+		name: "code_search",
+		label: "Code Search",
+		description:
+			"Search code by intent with automatic routing: semantic lookups (definition/usages/implementations of a symbol) go to LSP, literal text goes to text search — never grep for symbols. Requires query (symbol name or text); set mode explicitly when intent is known: definition|references|implementations|text; auto only when unsure. Optional filePath (+line+column) anchors the exact symbol; serverId forces a server; scopePath scopes text search. An empty LSP answer is returned as empty (no fallback); if the server is unavailable, labeled text matches are returned instead.",
+		promptSnippet: "Search code by intent (definition/usages/implementations/text) with automatic LSP-vs-text routing",
+		promptGuidelines: [
+			"Use code_search instead of grep/bash for definitions, usages/callers, implementations, or any symbol-by-name search; set mode explicitly when you know the intent, leave auto only when unsure",
+			"Reserve grep/bash text search for literal strings, logs, comments/TODOs, and files with no language server",
+		],
+		parameters: Type.Object({
+			query: Type.String({ description: "Symbol name (e.g. getUser), intent phrase ('where is getUser used'), or literal text when mode=text" }),
+			mode: Type.Optional(
+				Type.Union([Type.Literal("auto"), Type.Literal("definition"), Type.Literal("references"), Type.Literal("implementations"), Type.Literal("text")], {
+					description:
+						"auto (default): daemon routes by intent; bare symbol name = definition. definition|references|implementations: force semantic LSP. text: force literal text search, starts no server. Empty LSP result is a valid empty answer; unavailable server falls back to labeled text matches.",
+				}),
+			),
+			filePath: Type.Optional(Type.String({ description: "Anchor file: resolves the right server; with line+column, the exact symbol position (skips name resolution)" })),
+			line: Type.Optional(Type.Integer({ minimum: 1, description: "1-based line of the symbol in filePath (must be paired with column)" })),
+			column: Type.Optional(Type.Integer({ minimum: 1, description: "1-based column, UTF-16 code units (must be paired with line)" })),
+			serverId: Type.Optional(Type.String({ description: "Force/start this server for name resolution (e.g. typescript)" })),
+			scopePath: Type.Optional(Type.String({ description: "Directory/file to scope text search (default: session cwd)" })),
+			includeDeclaration: Type.Optional(Type.Boolean({ description: "references: include the declaration itself (default false)" })),
+		}),
+		async execute(_id: string, params: any, signal?: AbortSignal) {
+			// No install-retry prompt here by design: the daemon captures
+			// NOT_INSTALLED as an unavailable-LSP outcome and returns labeled
+			// text fallback instead of blocking on an interactive prompt.
+			const result = await requireDaemon().call(
+				"codeSearch",
+				{
+					query: params.query,
+					mode: params.mode ?? "auto",
+					...(params.filePath ? { file: params.filePath } : {}),
+					...(params.line !== undefined ? { line: params.line - 1 } : {}),
+					...(params.column !== undefined ? { character: params.column - 1 } : {}),
+					...(params.serverId ? { serverId: params.serverId } : {}),
+					...(params.scopePath ? { scopePath: params.scopePath } : {}),
+					...(params.includeDeclaration !== undefined ? { includeDeclaration: params.includeDeclaration } : {}),
+				},
+				60_000,
+				signal,
+			);
+			return toolResult(result);
 		},
 	});
 

@@ -131,7 +131,7 @@ impl Daemon {
     }
 
     pub async fn dispatch(&self, method: &str, params: &Value) -> LspResult<Value> {
-        if matches!(method, "definition" | "references" | "documentSymbols" | "workspaceSymbols" | "diagnostics" | "more") {
+        if matches!(method, "definition" | "references" | "implementation" | "codeSearch" | "documentSymbols" | "workspaceSymbols" | "diagnostics" | "more") {
             self.refresh_cache_config();
         }
         match method {
@@ -153,6 +153,8 @@ impl Daemon {
             "hover" => self.hover(params).await,
             "definition" => self.locations_tool(params, "definition").await,
             "references" => self.locations_tool(params, "references").await,
+            "implementation" => self.locations_tool(params, "implementation").await,
+            "codeSearch" => self.code_search(params).await,
             "documentSymbols" => self.document_symbols(params).await,
             "workspaceSymbols" => self.workspace_symbols(params).await,
             "more" => self.more(params).await,
@@ -621,10 +623,10 @@ impl Daemon {
         let (file, line, character) = file_pos_params(params)?;
         let prep = self.manager.prepare_file(&file).await?;
         crate::manager::validate(&prep.text, line, character)?;
-        let (lsp_method, cap) = if kind == "definition" {
-            ("textDocument/definition", "definitionProvider")
-        } else {
-            ("textDocument/references", "referencesProvider")
+        let (lsp_method, cap) = match kind {
+            "definition" => ("textDocument/definition", "definitionProvider"),
+            "implementation" => ("textDocument/implementation", "implementationProvider"),
+            _ => ("textDocument/references", "referencesProvider"),
         };
         require_capability(&prep.client, cap, kind)?;
         self.manager.sync_prepared(&prep, false).await?;
@@ -643,7 +645,11 @@ impl Daemon {
         let page_size = self.manager.effective_config().pagination.page_size.max(1);
         let (result_id, first) = self.cache.store_first_page(items.clone(), page_size, kind, &prep.def.id, &prep.root.to_string_lossy(), &file.to_string_lossy());
         let total = items.len();
-        let title = if kind == "definition" { "definitions" } else { "references" };
+        let title = match kind {
+            "definition" => "definitions",
+            "implementation" => "implementations",
+            _ => "references",
+        };
         let mut text = format!("Found {total} {title}.\n\nShowing {}-{} of {total}.\n", if total == 0 { 0 } else { 1 }, first.len());
         text.push_str(&format_location_lines(&first, &prep.root));
         text.push_str(&page_footer(first.len(), total, result_id.as_deref()));
@@ -723,6 +729,376 @@ impl Daemon {
         Ok(json!({"text": text.trim_end().to_string(), "details": details_page("workspaceSymbols", &used_server, &root_used, Path::new(""), first, total, first_len_hint(total, page_size), result_id)}))
     }
 
+
+    /// Unified intent-routed code search. Exactly one route runs per call:
+    /// LSP (definition/references/implementations) or bounded text search.
+    /// An LSP empty result or error falls back to *labeled* text matches —
+    /// never merged with LSP results, never masked as an LSP success.
+    async fn code_search(&self, params: &Value) -> LspResult<Value> {
+        let query = params.get("query").and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+            .ok_or_else(|| LspError::protocol("missing 'query' parameter"))?;
+        let mode = params.get("mode").and_then(|v| v.as_str()).unwrap_or("auto");
+        if !matches!(mode, "auto" | "definition" | "references" | "implementations" | "implementation" | "text") {
+            return Err(LspError::protocol(format!("invalid mode '{mode}'")));
+        }
+        let opt_file = params.get("file").or_else(|| params.get("filePath")).or_else(|| params.get("path"))
+            .and_then(|v| v.as_str()).map(PathBuf::from);
+        let opt_line = params.get("line").and_then(|v| v.as_u64());
+        let opt_char = params.get("character").and_then(|v| v.as_u64());
+        if opt_line.is_some() != opt_char.is_some() {
+            return Err(LspError::protocol("line and character must be given together"));
+        }
+        let server_id_req = params.get("serverId").and_then(|v| v.as_str()).map(str::to_string);
+        let text_root = params.get("scopePath").and_then(|v| v.as_str())
+            .map(|s| { let p = PathBuf::from(s); if p.is_absolute() { p } else { self.manager.cwd.join(p) } })
+            .unwrap_or_else(|| self.manager.cwd.clone());
+        let include_decl_param = params.get("includeDeclaration").and_then(|v| v.as_bool());
+        let (resolved, identifier, fallback_query) = crate::search::classify(&query, mode);
+        let resolved_name = resolved.mode_name().to_string();
+        let cfg = self.manager.effective_config();
+
+        // Pure text route: no server is started for literal text.
+        if resolved == crate::search::Resolved::Text {
+            let items = self.run_text_search(&text_root, &query, false).await;
+            return self.code_search_text_result(items, &text_root, &query, &identifier, &resolved_name,
+                "[route: text]", json!({"state": "not_applicable"}), json!({"used": false}), false, 0);
+        }
+
+        let kind = resolved.locations_kind().unwrap();
+        let include_decl = match &resolved {
+            crate::search::Resolved::References { include_declaration } => include_decl_param.unwrap_or(*include_declaration),
+            _ => false,
+        };
+        let mut server_known = String::new();
+        let mut ambiguous = false;
+        let mut candidates = 0usize;
+        let mut lsp_result: Option<Value> = None;
+        let mut lsp_error: Option<LspError> = None;
+        let mut lsp_empty = false;
+        let mut lsp_skipped = false;
+        let mut empty_root = text_root.clone();
+
+        if let (Some(file), Some(line), Some(ch)) = (&opt_file, opt_line, opt_char) {
+            // Direct positional request: the model named the exact spot.
+            let p2 = json!({"file": file, "line": line, "character": ch, "includeDeclaration": include_decl});
+            match self.locations_tool(&p2, kind).await {
+                Ok(res) => {
+                    if res.get("details").and_then(|d| d.get("total")).and_then(|t| t.as_u64()).unwrap_or(0) == 0 {
+                        server_known = res.get("details").and_then(|d| d.get("serverId")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        empty_root = res.get("details").and_then(|d| d.get("rootDir")).and_then(|v| v.as_str()).map(PathBuf::from).unwrap_or_else(|| text_root.clone());
+                        lsp_empty = true;
+                    } else {
+                        server_known = res.get("details").and_then(|d| d.get("serverId")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        lsp_result = Some(res);
+                    }
+                }
+                Err(e) => lsp_error = Some(e),
+            }
+        } else if identifier.is_none() {
+            lsp_skipped = true;
+        } else {
+            let ident = identifier.clone().unwrap();
+            match self.resolve_symbol_by_name(&ident, server_id_req.as_deref(), opt_file.as_deref()).await {
+                Err(e) => lsp_error = Some(e),
+                Ok((cands, server, root)) => {
+                    server_known = server.clone();
+                    candidates = cands.len();
+                    if cands.is_empty() {
+                        empty_root = root.clone();
+                        lsp_empty = true;
+                    } else if kind == "definition" {
+                        // Workspace-symbol locations already ARE the definitions.
+                        let mut items = cands.clone();
+                        for it in &mut items {
+                            it["source"] = json!("lsp:definition");
+                        }
+                        let page_size = cfg.pagination.page_size.max(1);
+                        let total = items.len();
+                        let (result_id, first) = self.cache.store_first_page(items.clone(), page_size, "definition", &server, &root.to_string_lossy(), "");
+                        let mut text = format!("Found {total} definitions.\n\nShowing {}-{} of {total}.\n", if total == 0 { 0 } else { 1 }, first.len());
+                        text.push_str(&format_location_lines(&first, &root));
+                        text.push_str(&page_footer(first.len(), total, result_id.as_deref()));
+                        let details = details_page("definition", &server, &root, Path::new(""), first, total, first_len_hint(total, page_size), result_id);
+                        lsp_result = Some(json!({"text": text.trim_end().to_string(), "details": details}));
+                    } else if cands.len() > 1 {
+                        // Ambiguous by-name lookup: LSP navigation needs an exact
+                        // position, and guessing a candidate would silently answer
+                        // for the wrong symbol. Return the candidates; the caller
+                        // re-runs with filePath+line+column of the intended one.
+                        let total = cands.len();
+                        let mut items = cands.clone();
+                        for it in &mut items {
+                            it["source"] = json!("lsp:workspaceSymbol");
+                        }
+                        let page_size = cfg.pagination.page_size.max(1);
+                        let (result_id, first) = self.cache.store_first_page(items.clone(), page_size, "workspaceSymbols", &server, &root.to_string_lossy(), "");
+                        let mut text = format!("[route: lsp/{kind} via {server}] {total} candidates named \"{ident}\" — ambiguous, choosing none. Re-run code_search with filePath + line + column of the candidate you mean:\n\nShowing {}-{} of {total}.\n", if total == 0 { 0 } else { 1 }, first.len());
+                        text.push_str(&format_symbol_lines(&first));
+                        text.push_str(&page_footer(first.len(), total, result_id.as_deref()));
+                        let mut details = details_page("codeSearch", &server, &root, Path::new(""), first, total, first_len_hint(total, page_size), result_id);
+                        if let Some(obj) = details.as_object_mut() {
+                            obj.insert("route".to_string(), json!("lsp"));
+                            obj.insert("resolvedMode".to_string(), json!(resolved_name));
+                            obj.insert("query".to_string(), json!(query));
+                            obj.insert("identifier".to_string(), json!(ident));
+                            obj.insert("serverId".to_string(), json!(server));
+                            obj.insert("lspStatus".to_string(), json!({"state": "ambiguous", "serverId": server}));
+                            obj.insert("fallback".to_string(), json!({"used": false}));
+                            obj.insert("ambiguous".to_string(), json!(true));
+                            obj.insert("candidates".to_string(), json!(total));
+                        }
+                        return Ok(json!({"text": text.trim_end().to_string(), "details": details}));
+                    } else {
+                        let first = &cands[0];
+                        let uri = first.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+                        let line = first.get("range").and_then(|r| r.get("start")).and_then(|s| s.get("line")).and_then(|n| n.as_u64());
+                        let ch = first.get("range").and_then(|r| r.get("start")).and_then(|s| s.get("character")).and_then(|n| n.as_u64());
+                        match (paths::from_file_uri(uri), line, ch) {
+                            (Some(fpath), Some(line), Some(ch)) => {
+                                let p2 = json!({"file": fpath, "line": line, "character": ch, "includeDeclaration": include_decl});
+                                match self.locations_tool(&p2, kind).await {
+                                    Ok(res) => {
+                                        if res.get("details").and_then(|d| d.get("total")).and_then(|t| t.as_u64()).unwrap_or(0) == 0 {
+                                            lsp_empty = true;
+                                        } else {
+                                            server_known = res.get("details").and_then(|d| d.get("serverId")).and_then(|v| v.as_str()).unwrap_or(&server).to_string();
+                                            lsp_result = Some(res);
+                                        }
+                                    }
+                                    Err(e) => lsp_error = Some(e),
+                                }
+                            }
+                            _ => lsp_empty = true,
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(res) = lsp_result {
+            let mut details = res.get("details").cloned().unwrap_or(json!({}));
+            let source_tag = format!("lsp:{kind}");
+            if let Some(items) = details.get_mut("items").and_then(|v| v.as_array_mut()) {
+                for it in items.iter_mut() {
+                    it["source"] = json!(source_tag);
+                }
+            }
+            if let Some(obj) = details.as_object_mut() {
+                obj.insert("kind".to_string(), json!("codeSearch"));
+                obj.insert("route".to_string(), json!("lsp"));
+                obj.insert("resolvedMode".to_string(), json!(resolved_name));
+                obj.insert("query".to_string(), json!(query));
+                obj.insert("identifier".to_string(), identifier.as_ref().map(|i| json!(i)).unwrap_or(Value::Null));
+                obj.insert("serverId".to_string(), json!(server_known));
+                obj.insert("lspStatus".to_string(), json!({"state": "ok", "serverId": server_known}));
+                obj.insert("fallback".to_string(), json!({"used": false}));
+                obj.insert("ambiguous".to_string(), json!(ambiguous));
+                obj.insert("candidates".to_string(), json!(candidates));
+            }
+            let header = format!("[route: lsp/{kind} via {server_known}] ");
+            let body = res.get("text").and_then(|t| t.as_str()).unwrap_or("");
+            return Ok(json!({"text": format!("{header}{body}"), "details": details}));
+        }
+
+        // Empty LSP result is a valid answer, not a failure: return it as-is
+        // (state=empty) and do NOT run text search behind the caller's back.
+        if lsp_empty {
+            let file_for_details = opt_file.clone().unwrap_or_default();
+            let mut details = details_page("codeSearch", &server_known, &empty_root, &file_for_details, vec![], 0, 0, None);
+            let shown_name = identifier.clone().unwrap_or_else(|| query.clone());
+            if let Some(obj) = details.as_object_mut() {
+                obj.insert("route".to_string(), json!("lsp"));
+                obj.insert("resolvedMode".to_string(), json!(resolved_name));
+                obj.insert("query".to_string(), json!(query));
+                obj.insert("identifier".to_string(), identifier.as_ref().map(|i| json!(i)).unwrap_or(Value::Null));
+                obj.insert("serverId".to_string(), json!(server_known));
+                obj.insert("lspStatus".to_string(), json!({"state": "empty", "serverId": server_known}));
+                obj.insert("fallback".to_string(), json!({"used": false}));
+                obj.insert("ambiguous".to_string(), json!(false));
+                obj.insert("candidates".to_string(), json!(candidates));
+            }
+            let text = format!("[route: lsp/{kind} via {server_known}] Found 0 {kind} results for \"{shown_name}\" (empty result from LSP — a valid answer, not an error; no text fallback was run).");
+            return Ok(json!({"text": text, "details": details}));
+        }
+
+        // Real LSP errors (timeout/crash/protocol/invalid position) propagate
+        // honestly. Only *unavailable* LSP (not installed, not ready, no
+        // server for the file, capability missing) may fall back to text.
+        if !lsp_skipped {
+            if let Some(e) = &lsp_error {
+                if !matches!(e.code, "NOT_INSTALLED" | "SERVER_NOT_READY" | "NOT_FOUND" | "UNSUPPORTED") {
+                    return Err(lsp_error.take().unwrap());
+                }
+            }
+        }
+
+        // LSP unavailable (or no identifier extracted): labeled text fallback.
+        let (_state, lsp_status, fallback, header) = if lsp_skipped {
+            (
+                "skipped",
+                json!({"state": "skipped", "serverId": server_known, "message": "no identifier could be extracted from the query"}),
+                json!({"used": true, "reason": "no_identifier"}),
+                "[fallback: text — no identifier could be extracted from the query; matches are unverified text hits]".to_string(),
+            )
+        } else if lsp_empty {
+            (
+                "empty",
+                json!({"state": "empty", "serverId": server_known, "message": "LSP returned 0 results"}),
+                json!({"used": true, "reason": "lsp_empty"}),
+                format!("[fallback: text — LSP {kind} returned 0 results (empty, not an error); matches are unverified text hits]"),
+            )
+        } else {
+            let e = lsp_error.expect("code_search: error outcome must carry an error");
+            (
+                "error",
+                json!({"state": "unavailable", "code": e.code, "message": e.message, "serverId": server_known}),
+                json!({"used": true, "reason": e.code}),
+                format!("[fallback: text — LSP unavailable: {} {}; matches are unverified text hits]", e.code, e.message),
+            )
+        };
+        let needle = identifier.clone().unwrap_or_else(|| fallback_query.clone());
+        let items = self.run_text_search(&text_root, &needle, identifier.is_some()).await;
+        self.code_search_text_result(items, &text_root, &query, &identifier, &resolved_name,
+            &header, lsp_status, fallback, ambiguous, candidates)
+    }
+
+    async fn run_text_search(&self, root: &Path, needle: &str, whole_word: bool) -> Vec<Value> {
+        let root = root.to_path_buf();
+        let needle = needle.to_string();
+        tokio::task::spawn_blocking(move || crate::search::text_search(&root, &needle, whole_word))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Build a paginated text-route (or fallback) codeSearch response.
+    #[allow(clippy::too_many_arguments)]
+    fn code_search_text_result(
+        &self,
+        items: Vec<Value>,
+        root: &Path,
+        query: &str,
+        identifier: &Option<String>,
+        resolved_name: &str,
+        header: &str,
+        lsp_status: Value,
+        fallback: Value,
+        ambiguous: bool,
+        candidates: usize,
+    ) -> LspResult<Value> {
+        let page_size = self.manager.effective_config().pagination.page_size.max(1);
+        let total = items.len();
+        let (result_id, first) = self.cache.store_first_page(items.clone(), page_size, "codeSearchText", "", &root.to_string_lossy(), "");
+        let mut text = format!("{header}\nFound {total} text matches for \"{query}\".\n\nShowing {}-{} of {total}.\n", if total == 0 { 0 } else { 1 }, first.len());
+        text.push_str(&format_text_lines(&first, root));
+        text.push_str(&page_footer(first.len(), total, result_id.as_deref()));
+        let mut details = details_page("codeSearch", "", root, Path::new(""), first, total, first_len_hint(total, page_size), result_id);
+        if let Some(obj) = details.as_object_mut() {
+            obj.insert("route".to_string(), json!(if fallback.get("used").and_then(|v| v.as_bool()).unwrap_or(false) { "fallback_text" } else { "text" }));
+            obj.insert("resolvedMode".to_string(), json!(resolved_name));
+            obj.insert("query".to_string(), json!(query));
+            obj.insert("identifier".to_string(), identifier.as_ref().map(|i| json!(i)).unwrap_or(Value::Null));
+            obj.insert("serverId".to_string(), json!(""));
+            obj.insert("lspStatus".to_string(), lsp_status);
+            obj.insert("fallback".to_string(), fallback);
+            obj.insert("ambiguous".to_string(), json!(ambiguous));
+            obj.insert("candidates".to_string(), json!(candidates));
+        }
+        Ok(json!({"text": text.trim_end().to_string(), "details": details}))
+    }
+
+    /// Resolve a symbol name to candidate locations via workspace symbols.
+    /// Never spawns a server for a bare name (no serverId, no anchor file):
+    /// only already-running servers are asked. Returns exact-name matches
+    /// (case-insensitive fallback) that carry a usable range.
+    async fn resolve_symbol_by_name(&self, identifier: &str, server_id: Option<&str>, anchor: Option<&Path>) -> LspResult<(Vec<Value>, String, PathBuf)> {
+        let cfg = self.manager.effective_config();
+        let mut all: Vec<Value> = Vec::new();
+        let mut used_server = String::new();
+        let mut root_used = self.manager.cwd.clone();
+        if let Some(sid) = server_id {
+            let def = cfg.servers.get(sid).ok_or_else(|| LspError::not_found(format!("unknown server '{sid}'")))?.clone();
+            require_capability_name(&def)?;
+            let client = self.manager.ensure_client(&def, &self.manager.cwd.clone(), None).await?;
+            if !client.capability("workspaceSymbolProvider") {
+                return Err(LspError::unsupported(format!("server '{sid}' does not support workspace symbols")));
+            }
+            used_server = def.id.clone();
+            let result = client.request("workspace/symbol", json!({"query": identifier}), WS_TIMEOUT_MS).await?;
+            all = normalize_workspace_symbols(&result);
+        } else if let Some(file) = anchor {
+            let prep = self.manager.prepare_file(file).await?;
+            if !prep.client.capability("workspaceSymbolProvider") {
+                return Err(LspError::unsupported(format!("server '{}' does not support workspace symbols", prep.def.id)));
+            }
+            // Sync so the anchor document is indexed/open for the query.
+            self.manager.sync_prepared(&prep, false).await?;
+            used_server = prep.def.id.clone();
+            root_used = prep.root.clone();
+            let result = prep.client.request("workspace/symbol", json!({"query": identifier}), WS_TIMEOUT_MS).await?;
+            all = normalize_workspace_symbols(&result);
+        } else {
+            let mut any_running = false;
+            let mut last_err: Option<LspError> = None;
+            for h in self.manager.running_handles().await {
+                if h.state != "running" {
+                    continue;
+                }
+                any_running = true;
+                let def = match cfg.servers.get(&h.key.0) {
+                    Some(d) => d.clone(),
+                    None => continue,
+                };
+                let client = match self.manager.ensure_client(&def, &h.key.1, None).await {
+                    Ok(c) => c,
+                    Err(e) => { last_err = Some(e); continue; }
+                };
+                if !client.capability("workspaceSymbolProvider") {
+                    continue;
+                }
+                match client.request("workspace/symbol", json!({"query": identifier}), WS_TIMEOUT_MS).await {
+                    Ok(result) => {
+                        used_server = def.id.clone();
+                        root_used = h.key.1.clone();
+                        all.extend(normalize_workspace_symbols(&result));
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if used_server.is_empty() {
+                return Err(match last_err {
+                    Some(e) => e,
+                    None if any_running => LspError::server_not_ready("no running language server supports workspace symbols".to_string()),
+                    None => LspError::server_not_ready("no running language servers; pass filePath/serverId or call a file-scoped LSP tool first".to_string()),
+                });
+            }
+        }
+        sort_workspace_symbols(&mut all, identifier);
+        let positionable = |it: &Value| {
+            it.get("range").and_then(|r| r.get("start")).and_then(|s| s.get("line")).is_some()
+                && it.get("range").and_then(|r| r.get("start")).and_then(|s| s.get("character")).is_some()
+        };
+        let name_of = |it: &Value| it.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+        let mut chosen: Vec<Value> = all.iter().filter(|it| positionable(it) && name_of(it) == identifier).cloned().collect();
+        if chosen.is_empty() {
+            chosen = all.iter().filter(|it| positionable(it) && name_of(it).eq_ignore_ascii_case(identifier)).cloned().collect();
+        }
+        chosen.truncate(50);
+        // Dedupe identical (name, uri, line, character) candidates — some
+        // servers report the same symbol twice.
+        let mut seen = std::collections::HashSet::new();
+        chosen.retain(|it| {
+            let key = (
+                name_of(it),
+                it.get("uri").and_then(|u| u.as_str()).unwrap_or("").to_string(),
+                it.get("range").and_then(|r| r.get("start")).and_then(|s| s.get("line")).and_then(|n| n.as_u64()),
+                it.get("range").and_then(|r| r.get("start")).and_then(|s| s.get("character")).and_then(|n| n.as_u64()),
+            );
+            seen.insert(key)
+        });
+        Ok((chosen, used_server, root_used))
+    }
+
     async fn more(&self, params: &Value) -> LspResult<Value> {
         let id = params.get("resultId").and_then(|v| v.as_str()).unwrap_or("");
         if id.is_empty() || !id.starts_with("lspres_") {
@@ -749,6 +1125,7 @@ impl Daemon {
         let body = match kind.as_str() {
             "diagnostics" => format_diagnostic_lines(&items, &root),
             "documentSymbols" | "workspaceSymbols" => format_symbol_lines(&items),
+            "codeSearchText" => format_text_lines(&items, &root),
             _ => format_location_lines(&items, &root),
         };
         let mut text = format!("Showing {start}-{end} of {total}.\n\n{body}");
@@ -1016,6 +1393,23 @@ fn format_location_lines(items: &[Value], root: &Path) -> String {
     out
 }
 
+
+fn format_text_lines(items: &[Value], root: &Path) -> String {
+    let mut out = String::new();
+    for it in items {
+        let uri = it.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+        let line = it.get("range").and_then(|r| r.get("start")).and_then(|s| s.get("line")).and_then(|n| n.as_u64()).unwrap_or(0) + 1;
+        let ch = it.get("range").and_then(|r| r.get("start")).and_then(|s| s.get("character")).and_then(|n| n.as_u64()).unwrap_or(0) + 1;
+        let snippet = it.get("text").and_then(|t| t.as_str()).unwrap_or("");
+        let trimmed = snippet.trim();
+        if trimmed.is_empty() {
+            out.push_str(&format!("{}:{}:{}\n", rel_from_uri(uri, root), line, ch));
+        } else {
+            out.push_str(&format!("{}:{}:{} {}\n", rel_from_uri(uri, root), line, ch, trimmed));
+        }
+    }
+    out
+}
 fn hover_text(result: &Value) -> String {
     let contents = result.get("contents").cloned().unwrap_or(Value::Null);
     match contents {

@@ -82,6 +82,8 @@ The shim resolves the daemon in this order:
 | `lsp_references` | All usages (paginated, `includeDeclaration` option) |
 | `lsp_document_symbols` | File structure: classes, methods, functions, variables |
 | `lsp_workspace_symbols` | Search symbols across the project |
+| `lsp_implementation` | Implementations of the interface/trait at a position |
+| `code_search` | Intent-routed search: semantic lookups (definition / usages / implementations) go to LSP, literal text to bounded text search. `mode` is explicit (`definition`/`references`/`implementations`/`text`); `auto` routes by intent. Name resolution uses `workspace/symbol`; ambiguous names return candidates instead of a guess. An empty LSP answer is returned as empty (no silent grep fallback); only an *unavailable* server falls back to labeled text matches |
 | `lsp_more` | Next page of a paginated result (`resultId`) |
 
 All positions are **1-based** `line`/`column` (UTF-16 code units, LSP-style).

@@ -156,6 +156,7 @@ fn main() {
                             "hoverProvider": true,
                             "definitionProvider": true,
                             "referencesProvider": true,
+                            "implementationProvider": true,
                             "documentSymbolProvider": true,
                             "workspaceSymbolProvider": true
                         },
@@ -228,7 +229,7 @@ fn main() {
                     "params": {"uri": uri, "diagnostics": []}
                 }));
             }
-            "textDocument/hover" | "textDocument/definition" | "textDocument/references" => {
+            "textDocument/hover" | "textDocument/definition" | "textDocument/references" | "textDocument/implementation" => {
                 if std::env::var("MOCK_LSP_OVERSIZE").map(|v| v == "1").unwrap_or(false) {
                     let _ = write!(stdout, "Content-Length: 17000000\r\n\r\n{{}}");
                     let _ = stdout.flush();
@@ -256,7 +257,7 @@ fn main() {
                         };
                         write_frame(&mut stdout, &serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}));
                     }
-                    "textDocument/definition" => {
+                    "textDocument/definition" | "textDocument/implementation" => {
                         let result = match word_at(line_text, ch) {
                             Some((w, _, _)) => {
                                 let defs = find_defs(&docs, &w);

@@ -9,6 +9,7 @@ pub mod framing;
 pub mod installer;
 pub mod manager;
 pub mod paths;
+pub mod search;
 pub mod trust;
 
 pub use error::{LspError, LspResult};
