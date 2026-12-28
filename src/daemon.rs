@@ -569,7 +569,17 @@ impl Daemon {
             return Ok(json!({"text": "", "details": {"ok": true, "skipped": true}}));
         }
         let wait_ms = params.get("waitMs").and_then(|v| v.as_u64()).map(|n| n.min(30_000));
-        let prep = self.manager.prepare_file(&file).await?;
+        let prep = match self.manager.prepare_file(&file).await {
+            Ok(p) => p,
+            // Unsupported file type (e.g. .txt): auto-diagnostics simply
+            // does not apply. This internal method must answer empty-ok
+            // instead of an error the shim would warn about on every
+            // write/edit of a non-code file.
+            Err(e) if e.code == "NOT_FOUND" && e.message.contains("no language server configured") => {
+                return Ok(json!({"text": "", "details": {"ok": true, "skipped": true, "reason": "unsupported file type"}}));
+            }
+            Err(e) => return Err(e),
+        };
         let wait_ms = wait_ms.unwrap_or_else(|| prep.def.diagnostics_wait_ms_opt.unwrap_or(cfg.diagnostics.wait_ms));
         let seq_before = self.manager.diag_seq(&prep.def.id, &prep.root, &prep.uri);
         self.manager.sync_prepared(&prep, true).await?;

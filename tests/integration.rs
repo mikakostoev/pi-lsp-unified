@@ -369,3 +369,22 @@ fn daemon_env_secrets_do_not_reach_servers() {
     let _ = std::fs::remove_dir_all(&base);
     let _ = std::fs::remove_dir_all(&base2);
 }
+
+#[test]
+fn check_diagnostics_on_unsupported_extension_is_empty_ok() {
+    // Regression: write/edit of a .txt (or any unmapped) file made the
+    // daemon answer NOT_FOUND, which the shim warned about on every
+    // non-code file write. Auto-diagnostics must be empty-ok instead.
+    let (mut d, base, project, log) = mock_daemon("txt", vec![], vec![]);
+    let f = project.join("notes.txt");
+    std::fs::write(&f, "just some notes\n").unwrap();
+    let r = d.call("checkDiagnostics", json!({"file": f.to_string_lossy(), "waitMs": 100}))
+        .expect("unsupported extension must be empty-ok, not an error");
+    assert_eq!(r["text"], "", "expected empty diagnostics text: {r}");
+    assert_eq!(r["details"]["skipped"], true, "expected skipped flag: {r}");
+    // and no server must have been spawned for it
+    let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(!log_text.contains("initialize"), "no server may start for .txt:\n{log_text}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}

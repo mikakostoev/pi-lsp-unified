@@ -520,7 +520,13 @@ export default function (pi: ExtensionAPI) {
 			} catch (e: any) {
 				// Never fail write/edit because of diagnostics. Stay silent for
 				// missing servers; surface other problems once, briefly.
-				if (e?.code && e.code !== "NOT_INSTALLED") {
+				const silent =
+					!e?.code ||
+					e.code === "NOT_INSTALLED" ||
+					e.code === "NOT_FOUND" ||
+					e.code === "UNSUPPORTED" ||
+					String(e?.message ?? "").includes("no language server configured");
+				if (!silent) {
 					ctx.ui.notify(`LSP diagnostics unavailable: ${e.message}`, "warning");
 				}
 				return undefined;
