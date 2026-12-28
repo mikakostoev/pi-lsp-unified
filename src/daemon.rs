@@ -752,6 +752,15 @@ impl Daemon {
         let server_id_req = params.get("serverId").and_then(|v| v.as_str()).map(str::to_string);
         let text_root = params.get("scopePath").and_then(|v| v.as_str())
             .map(|s| { let p = PathBuf::from(s); if p.is_absolute() { p } else { self.manager.cwd.join(p) } })
+            .or_else(|| opt_file.as_ref().map(|f| {
+                // Anchor on the file's project root so text search (and its
+                // fallback) covers the right tree even when the session cwd
+                // is somewhere else entirely.
+                let abs = abs_file(&self.manager.cwd, f);
+                let dir = abs.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| self.manager.cwd.clone());
+                const MARKERS: &[&str] = &[".git", "Cargo.toml", "package.json", "pyproject.toml", "pyrightconfig.json", "go.mod", "pom.xml", "build.gradle", "tsconfig.json", "composer.json"];
+                paths::find_project_root(&dir, MARKERS).unwrap_or(dir)
+            }))
             .unwrap_or_else(|| self.manager.cwd.clone());
         let include_decl_param = params.get("includeDeclaration").and_then(|v| v.as_bool());
         let (resolved, identifier, fallback_query) = crate::search::classify(&query, mode);
@@ -852,16 +861,30 @@ impl Daemon {
                     } else {
                         let first = &cands[0];
                         let uri = first.get("uri").and_then(|u| u.as_str()).unwrap_or("");
-                        let line = first.get("range").and_then(|r| r.get("start")).and_then(|s| s.get("line")).and_then(|n| n.as_u64());
-                        let ch = first.get("range").and_then(|r| r.get("start")).and_then(|s| s.get("character")).and_then(|n| n.as_u64());
+                        let (line, ch) = match candidate_pos(first) {
+                            Some((l, c)) => (Some(l), Some(c)),
+                            None => (None, None),
+                        };
                         match (paths::from_file_uri(uri), line, ch) {
                             (Some(fpath), Some(line), Some(ch)) => {
                                 let p2 = json!({"file": fpath, "line": line, "character": ch, "includeDeclaration": include_decl});
                                 match self.locations_tool(&p2, kind).await {
+                                    Ok(res) if res.get("details").and_then(|d| d.get("total")).and_then(|t| t.as_u64()).unwrap_or(0) == 0 => {
+                                        // Cold server may not have indexed the synced
+                                        // document yet (observed with pyright): retry
+                                        // once after a short wait before declaring empty.
+                                        tokio::time::sleep(Duration::from_millis(500)).await;
+                                        match self.locations_tool(&p2, kind).await {
+                                            Ok(res2) if res2.get("details").and_then(|d| d.get("total")).and_then(|t| t.as_u64()).unwrap_or(0) > 0 => {
+                                                server_known = res2.get("details").and_then(|d| d.get("serverId")).and_then(|v| v.as_str()).unwrap_or(&server).to_string();
+                                                lsp_result = Some(res2);
+                                            }
+                                            Ok(_) => lsp_empty = true,
+                                            Err(e) => lsp_error = Some(e),
+                                        }
+                                    }
                                     Ok(res) => {
-                                        if res.get("details").and_then(|d| d.get("total")).and_then(|t| t.as_u64()).unwrap_or(0) == 0 {
-                                            lsp_empty = true;
-                                        } else {
+                                        {
                                             server_known = res.get("details").and_then(|d| d.get("serverId")).and_then(|v| v.as_str()).unwrap_or(&server).to_string();
                                             lsp_result = Some(res);
                                         }
@@ -1007,6 +1030,20 @@ impl Daemon {
         Ok(json!({"text": text.trim_end().to_string(), "details": details}))
     }
 
+    /// workspace/symbol with one cold-start retry: a freshly spawned server
+    /// that just received didOpen may not have indexed the document yet and
+    /// answers empty; a short wait + one retry avoids a false "empty".
+    async fn workspace_symbol_query(&self, client: &crate::client::LspClient, identifier: &str) -> LspResult<Vec<Value>> {
+        let result = client.request("workspace/symbol", json!({"query": identifier}), WS_TIMEOUT_MS).await?;
+        let items = normalize_workspace_symbols(&result);
+        if !items.is_empty() {
+            return Ok(items);
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let result = client.request("workspace/symbol", json!({"query": identifier}), WS_TIMEOUT_MS).await?;
+        Ok(normalize_workspace_symbols(&result))
+    }
+
     /// Resolve a symbol name to candidate locations via workspace symbols.
     /// Never spawns a server for a bare name (no serverId, no anchor file):
     /// only already-running servers are asked. Returns exact-name matches
@@ -1024,8 +1061,7 @@ impl Daemon {
                 return Err(LspError::unsupported(format!("server '{sid}' does not support workspace symbols")));
             }
             used_server = def.id.clone();
-            let result = client.request("workspace/symbol", json!({"query": identifier}), WS_TIMEOUT_MS).await?;
-            all = normalize_workspace_symbols(&result);
+            all = self.workspace_symbol_query(&client, identifier).await?;
         } else if let Some(file) = anchor {
             let prep = self.manager.prepare_file(file).await?;
             if !prep.client.capability("workspaceSymbolProvider") {
@@ -1035,8 +1071,7 @@ impl Daemon {
             self.manager.sync_prepared(&prep, false).await?;
             used_server = prep.def.id.clone();
             root_used = prep.root.clone();
-            let result = prep.client.request("workspace/symbol", json!({"query": identifier}), WS_TIMEOUT_MS).await?;
-            all = normalize_workspace_symbols(&result);
+            all = self.workspace_symbol_query(&prep.client, identifier).await?;
         } else {
             let mut any_running = false;
             let mut last_err: Option<LspError> = None;
@@ -1074,10 +1109,7 @@ impl Daemon {
             }
         }
         sort_workspace_symbols(&mut all, identifier);
-        let positionable = |it: &Value| {
-            it.get("range").and_then(|r| r.get("start")).and_then(|s| s.get("line")).is_some()
-                && it.get("range").and_then(|r| r.get("start")).and_then(|s| s.get("character")).is_some()
-        };
+        let positionable = |it: &Value| candidate_pos(it).is_some();
         let name_of = |it: &Value| it.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
         let mut chosen: Vec<Value> = all.iter().filter(|it| positionable(it) && name_of(it) == identifier).cloned().collect();
         if chosen.is_empty() {
@@ -1091,8 +1123,8 @@ impl Daemon {
             let key = (
                 name_of(it),
                 it.get("uri").and_then(|u| u.as_str()).unwrap_or("").to_string(),
-                it.get("range").and_then(|r| r.get("start")).and_then(|s| s.get("line")).and_then(|n| n.as_u64()),
-                it.get("range").and_then(|r| r.get("start")).and_then(|s| s.get("character")).and_then(|n| n.as_u64()),
+                candidate_pos(it).map(|(l, _)| l),
+                candidate_pos(it).map(|(_, c)| c),
             );
             seen.insert(key)
         });
@@ -1502,6 +1534,22 @@ fn format_symbol_lines(items: &[Value]) -> String {
     out
 }
 
+/// Best (line, character) to navigate to for a workspace symbol: the
+/// selectionRange (name span) when present, else the full range start.
+/// Some servers report the full range starting at the `def`/`fn` keyword,
+/// where references/definition lookups resolve nothing.
+fn candidate_pos(it: &Value) -> Option<(u64, u64)> {
+    for key in ["selectionRange", "range"] {
+        if let (Some(l), Some(c)) = (
+            it.get(key).and_then(|r| r.get("start")).and_then(|x| x.get("line")).and_then(|n| n.as_u64()),
+            it.get(key).and_then(|r| r.get("start")).and_then(|x| x.get("character")).and_then(|n| n.as_u64()),
+        ) {
+            return Some((l, c));
+        }
+    }
+    None
+}
+
 fn normalize_workspace_symbols(result: &Value) -> Vec<Value> {
     let arr: Vec<Value> = match result {
         Value::Array(a) => a.clone(),
@@ -1525,6 +1573,7 @@ fn normalize_workspace_symbols(result: &Value) -> Vec<Value> {
             "name": it.get("name").and_then(|n| n.as_str()).unwrap_or(""),
             "kind": kind, "kindName": symbol_kind_name(kind),
             "uri": uri, "range": range,
+            "selectionRange": it.get("selectionRange").cloned().unwrap_or(json!(null)),
             "containerName": it.get("containerName").cloned().unwrap_or(json!("")),
             "depth": 0,
         })
